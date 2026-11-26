@@ -116,13 +116,28 @@ public sealed class TrayIconManager : IDisposable
         return IntPtr.Zero;
     }
 
+    private static readonly SolidColorBrush MenuBgBrush = FreezeBrush(Color.FromRgb(0x14, 0x15, 0x1A));
+    private static readonly SolidColorBrush MenuFgBrush = FreezeBrush(Color.FromRgb(0xE8, 0xEA, 0xF0));
+    private static readonly SolidColorBrush MenuBorderBrush = FreezeBrush(Color.FromRgb(0x2A, 0x2D, 0x36));
+
+    private static SolidColorBrush FreezeBrush(Color color)
+    {
+        var b = new SolidColorBrush(color);
+        b.Freeze();
+        return b;
+    }
+
     private void ShowContextMenu()
     {
+        // Classic Win32 Shell_NotifyIcon requirement so clicking outside reliably dismisses the popup menu
+        if (_hwnd != IntPtr.Zero)
+            _ = NativeMethods.SetForegroundWindow(_hwnd);
+
         var menu = new ContextMenu
         {
-            Background = new SolidColorBrush(Color.FromRgb(0x14, 0x15, 0x1A)),
-            Foreground = new SolidColorBrush(Color.FromRgb(0xE8, 0xEA, 0xF0)),
-            BorderBrush = new SolidColorBrush(Color.FromRgb(0x2A, 0x2D, 0x36)),
+            Background = MenuBgBrush,
+            Foreground = MenuFgBrush,
+            BorderBrush = MenuBorderBrush,
             BorderThickness = new Thickness(1)
         };
 
@@ -142,7 +157,7 @@ public sealed class TrayIconManager : IDisposable
         var item = new MenuItem
         {
             Header = header,
-            Foreground = new SolidColorBrush(Color.FromRgb(0xE8, 0xEA, 0xF0)),
+            Foreground = MenuFgBrush,
             Background = Brushes.Transparent
         };
         item.Click += (_, _) => action();

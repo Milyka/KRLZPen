@@ -25,9 +25,11 @@ public partial class ToolbarWindow : Window
     private readonly Action? _onSaveSettings;
 
     private IntPtr _hwnd;
+    private HwndSource? _hwndSource;
     private bool _isDragging;
-    private Point _dragStartScreenDip;
-    private Point _windowStartPos;
+    private NativeMethods.POINT _dragStartCursorPhys;
+    private int _windowStartLeftPhys;
+    private int _windowStartTopPhys;
 
     public IntPtr Handle => _hwnd;
     public PopoverWindow Popover => _popover;
@@ -99,8 +101,8 @@ public partial class ToolbarWindow : Window
     private void OnSourceInitialized(object? sender, EventArgs e)
     {
         _hwnd = new WindowInteropHelper(this).Handle;
-        var source = HwndSource.FromHwnd(_hwnd);
-        source?.AddHook(WndProc);
+        _hwndSource = HwndSource.FromHwnd(_hwnd);
+        _hwndSource?.AddHook(WndProc);
 
         NativeMethods.ApplyToolWindowStyle(_hwnd, noActivate: true, clickThrough: false);
         bool acrylic = FluentBackdropHelper.Apply(this, !_state.IsLightTheme);
@@ -124,6 +126,8 @@ public partial class ToolbarWindow : Window
 
     private void OnWindowClosed(object? sender, EventArgs e)
     {
+        _hwndSource?.RemoveHook(WndProc);
+        _hwndSource = null;
         _state.PropertyChanged -= OnStatePropertyChanged;
         L.LanguageChanged -= OnLanguageChanged;
         _popover.HidePopover(immediate: true);
@@ -201,9 +205,41 @@ public partial class ToolbarWindow : Window
         HandleStateChanged(e.PropertyName);
     }
 
+    private static bool AffectsDockVisuals(string? propName) => propName is null or
+        nameof(AppState.IsDrawMode) or
+        nameof(AppState.ActiveTool) or
+        nameof(AppState.ActiveBrush) or
+        nameof(AppState.LastPencilKind) or
+        nameof(AppState.LastPaintBrushKind) or
+        nameof(AppState.LastEraserTool) or
+        nameof(AppState.LastShapeTool) or
+        nameof(AppState.LastMarkTool) or
+        nameof(AppState.LastPresentationTool) or
+        nameof(AppState.StampMode) or
+        nameof(AppState.CounterFormat) or
+        nameof(AppState.ActiveStampText) or
+        nameof(AppState.ActiveVectorMark) or
+        nameof(AppState.NextStepNumber) or
+        nameof(AppState.PrimaryColor) or
+        nameof(AppState.SecondaryColor) or
+        nameof(AppState.ActiveColorSlot) or
+        nameof(AppState.IsNoFill) or
+        nameof(AppState.CanUndo) or
+        nameof(AppState.CanRedo) or
+        nameof(AppState.IsSpotlightActive) or
+        nameof(AppState.IsZoomActive) or
+        nameof(AppState.BackdropMode) or
+        nameof(AppState.IsObsStealthEnabled) or
+        nameof(AppState.IsWindowPinEnabled) or
+        nameof(AppState.IsToolbarVertical) or
+        nameof(AppState.IsLightTheme) or
+        nameof(AppState.UseSystemAccentColor) or
+        nameof(AppState.LanguageCode);
+
     private void HandleStateChanged(string? propName)
     {
-        RefreshVisualStates();
+        if (AffectsDockVisuals(propName))
+            RefreshVisualStates();
 
         if (propName == nameof(AppState.IsDrawMode))
             _sideSliders.UpdateVisibilityForMode(IsVisible);
@@ -805,22 +841,25 @@ public partial class ToolbarWindow : Window
             return;
 
         _popover.HidePopover();
+        if (_hwnd == IntPtr.Zero || !NativeMethods.GetCursorPos(out _dragStartCursorPhys) ||
+            !NativeMethods.GetWindowRect(_hwnd, out var rect))
+            return;
+
         _isDragging = true;
-        _dragStartScreenDip = GetCursorDip();
-        _windowStartPos = new Point(Left, Top);
+        _windowStartLeftPhys = rect.Left;
+        _windowStartTopPhys = rect.Top;
         DragGrip.CaptureMouse();
         e.Handled = true;
     }
 
     private void OnDragGripMouseMove(object sender, MouseEventArgs e)
     {
-        if (!_isDragging)
+        if (!_isDragging || _hwnd == IntPtr.Zero || !NativeMethods.GetCursorPos(out var cur))
             return;
 
-        var cur = GetCursorDip();
-        Left = _windowStartPos.X + (cur.X - _dragStartScreenDip.X);
-        Top = _windowStartPos.Y + (cur.Y - _dragStartScreenDip.Y);
-        ClampToMonitorWorkArea();
+        int nextX = _windowStartLeftPhys + (cur.X - _dragStartCursorPhys.X);
+        int nextY = _windowStartTopPhys + (cur.Y - _dragStartCursorPhys.Y);
+        NativeMethods.MoveWindowClampedPhysical(_hwnd, nextX, nextY, cur);
     }
 
     private void OnDragGripMouseUp(object sender, MouseButtonEventArgs e)
@@ -830,20 +869,9 @@ public partial class ToolbarWindow : Window
 
         _isDragging = false;
         DragGrip.ReleaseMouseCapture();
-        ClampToMonitorWorkArea();
+        if (_hwnd != IntPtr.Zero && NativeMethods.GetWindowRect(_hwnd, out var rect))
+            NativeMethods.MoveWindowClampedPhysical(_hwnd, rect.Left, rect.Top);
         _onSaveSettings?.Invoke();
         e.Handled = true;
-    }
-
-    private Point GetCursorDip()
-    {
-        if (!NativeMethods.GetCursorPos(out var pt))
-            return new Point(Left, Top);
-
-        var source = PresentationSource.FromVisual(this);
-        if (source?.CompositionTarget is not null)
-            return source.CompositionTarget.TransformFromDevice.Transform(new Point(pt.X, pt.Y));
-
-        return new Point(pt.X, pt.Y);
     }
 }

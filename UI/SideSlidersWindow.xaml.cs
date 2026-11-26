@@ -22,12 +22,14 @@ public partial class SideSlidersWindow : Window
     private readonly AppState _state;
     private readonly OverlayWindow _overlayWindow;
     private IntPtr _hwnd;
+    private HwndSource? _hwndSource;
     private bool _suppressSync;
     private bool _isDraggingWindow;
     private bool _isDraggingSize;
     private bool _isDraggingOpacity;
-    private Point _dragStartScreenDip;
-    private Point _windowStartPos;
+    private NativeMethods.POINT _dragStartCursorPhys;
+    private int _windowStartLeftPhys;
+    private int _windowStartTopPhys;
 
     public IntPtr Handle => _hwnd;
 
@@ -88,8 +90,8 @@ public partial class SideSlidersWindow : Window
     private void OnSourceInitialized(object? sender, EventArgs e)
     {
         _hwnd = new WindowInteropHelper(this).Handle;
-        var source = HwndSource.FromHwnd(_hwnd);
-        source?.AddHook(WndProc);
+        _hwndSource = HwndSource.FromHwnd(_hwnd);
+        _hwndSource?.AddHook(WndProc);
 
         NativeMethods.ApplyToolWindowStyle(_hwnd, noActivate: true, clickThrough: false);
         FluentBackdropHelper.Apply(this, !_state.IsLightTheme);
@@ -104,6 +106,8 @@ public partial class SideSlidersWindow : Window
 
     private void OnWindowClosed(object? sender, EventArgs e)
     {
+        _hwndSource?.RemoveHook(WndProc);
+        _hwndSource = null;
         _state.PropertyChanged -= OnStatePropertyChanged;
         L.LanguageChanged -= OnLanguageChanged;
     }
@@ -283,22 +287,25 @@ public partial class SideSlidersWindow : Window
         if (e.ChangedButton != MouseButton.Left)
             return;
 
+        if (_hwnd == IntPtr.Zero || !NativeMethods.GetCursorPos(out _dragStartCursorPhys) ||
+            !NativeMethods.GetWindowRect(_hwnd, out var rect))
+            return;
+
         _isDraggingWindow = true;
-        _dragStartScreenDip = GetCursorDip();
-        _windowStartPos = new Point(Left, Top);
+        _windowStartLeftPhys = rect.Left;
+        _windowStartTopPhys = rect.Top;
         DragGrip.CaptureMouse();
         e.Handled = true;
     }
 
     private void OnDragMouseMove(object sender, MouseEventArgs e)
     {
-        if (!_isDraggingWindow)
+        if (!_isDraggingWindow || _hwnd == IntPtr.Zero || !NativeMethods.GetCursorPos(out var cur))
             return;
 
-        var cur = GetCursorDip();
-        Left = _windowStartPos.X + (cur.X - _dragStartScreenDip.X);
-        Top = _windowStartPos.Y + (cur.Y - _dragStartScreenDip.Y);
-        ClampToMonitorWorkArea();
+        int nextX = _windowStartLeftPhys + (cur.X - _dragStartCursorPhys.X);
+        int nextY = _windowStartTopPhys + (cur.Y - _dragStartCursorPhys.Y);
+        NativeMethods.MoveWindowClampedPhysical(_hwnd, nextX, nextY, cur);
     }
 
     private void OnDragMouseUp(object sender, MouseButtonEventArgs e)
@@ -308,19 +315,8 @@ public partial class SideSlidersWindow : Window
 
         _isDraggingWindow = false;
         DragGrip.ReleaseMouseCapture();
-        ClampToMonitorWorkArea();
+        if (_hwnd != IntPtr.Zero && NativeMethods.GetWindowRect(_hwnd, out var rect))
+            NativeMethods.MoveWindowClampedPhysical(_hwnd, rect.Left, rect.Top);
         e.Handled = true;
-    }
-
-    private Point GetCursorDip()
-    {
-        if (!NativeMethods.GetCursorPos(out var pt))
-            return new Point(Left, Top);
-
-        var source = PresentationSource.FromVisual(this);
-        if (source?.CompositionTarget is not null)
-            return source.CompositionTarget.TransformFromDevice.Transform(new Point(pt.X, pt.Y));
-
-        return new Point(pt.X, pt.Y);
     }
 }

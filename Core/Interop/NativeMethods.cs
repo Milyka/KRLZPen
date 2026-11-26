@@ -248,6 +248,10 @@ internal static class NativeMethods
     [DllImport("user32.dll", SetLastError = true)]
     public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool GetCursorPos(out POINT lpPoint);
@@ -348,7 +352,40 @@ internal static class NativeMethods
     }
 
     /// <summary>
-    /// Returns the DPI-aware WorkArea rectangle (in WPF DIPs) of the monitor containing the given visual or cursor.
+    /// Moves a window directly in physical pixels clamped to the target monitor's WorkArea,
+    /// avoiding mixed-DPI coordinate jumps when dragging across monitors with different scaling.
+    /// </summary>
+    public static void MoveWindowClampedPhysical(IntPtr hwnd, int desiredLeft, int desiredTop, POINT? anchorCursor = null)
+    {
+        if (hwnd == IntPtr.Zero || !GetWindowRect(hwnd, out var rect))
+            return;
+
+        int w = Math.Max(1, rect.Right - rect.Left);
+        int h = Math.Max(1, rect.Bottom - rect.Top);
+
+        var probePt = anchorCursor ?? new POINT { X = desiredLeft + w / 2, Y = desiredTop + h / 2 };
+        IntPtr hMon = MonitorFromPoint(probePt, MONITOR_DEFAULTTONEAREST);
+        if (hMon != IntPtr.Zero)
+        {
+            var mi = new MONITORINFO { cbSize = (uint)Marshal.SizeOf<MONITORINFO>() };
+            if (GetMonitorInfo(hMon, ref mi))
+            {
+                const int margin = 4;
+                int minX = mi.rcWork.Left + margin;
+                int maxX = Math.Max(minX, mi.rcWork.Right - w - margin);
+                int minY = mi.rcWork.Top + margin;
+                int maxY = Math.Max(minY, mi.rcWork.Bottom - h - margin);
+                desiredLeft = Math.Clamp(desiredLeft, minX, maxX);
+                desiredTop = Math.Clamp(desiredTop, minY, maxY);
+            }
+        }
+
+        _ = SetWindowPos(hwnd, HWND_TOPMOST, desiredLeft, desiredTop, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
+    /// <summary>
+    /// Returns the DPI-aware WorkArea rectangle (in the reference window's WPF DIP coordinate space)
+    /// for the monitor containing the given window or cursor, handling mixed-DPI multi-monitor layouts accurately.
     /// </summary>
     public static Rect GetMonitorWorkAreaDip(Window? referenceWindow, Point? fallbackDipPoint = null)
     {
@@ -372,33 +409,47 @@ internal static class NativeMethods
                 var mi = new MONITORINFO { cbSize = (uint)Marshal.SizeOf<MONITORINFO>() };
                 if (GetMonitorInfo(hMon, ref mi))
                 {
-                    double scaleX = 1.0;
-                    double scaleY = 1.0;
-
                     if (referenceWindow is not null)
                     {
                         var source = PresentationSource.FromVisual(referenceWindow);
                         if (source?.CompositionTarget is not null)
                         {
-                            scaleX = source.CompositionTarget.TransformToDevice.M11;
-                            scaleY = source.CompositionTarget.TransformToDevice.M22;
+                            var m = source.CompositionTarget.TransformFromDevice;
+                            var tl = m.Transform(new Point(mi.rcWork.Left, mi.rcWork.Top));
+                            var br = m.Transform(new Point(mi.rcWork.Right, mi.rcWork.Bottom));
+                            if (double.IsFinite(tl.X) && double.IsFinite(tl.Y) &&
+                                double.IsFinite(br.X) && double.IsFinite(br.Y) &&
+                                br.X > tl.X && br.Y > tl.Y)
+                            {
+                                return new Rect(tl, br);
+                            }
                         }
                     }
 
-                    if ((scaleX <= 0.01 || scaleY <= 0.01) &&
-                        GetDpiForMonitor(hMon, MDT_EFFECTIVE_DPI, out uint dpiX, out uint dpiY) == 0 &&
+                    double scaleX = 1.0;
+                    double scaleY = 1.0;
+                    if (GetDpiForMonitor(hMon, MDT_EFFECTIVE_DPI, out uint dpiX, out uint dpiY) == 0 &&
                         dpiX > 0 && dpiY > 0)
                     {
                         scaleX = dpiX / 96.0;
                         scaleY = dpiY / 96.0;
                     }
 
-                    if (scaleX <= 0.01) scaleX = 1.0;
-                    if (scaleY <= 0.01) scaleY = 1.0;
+                    // Convert monitor work-area width/height with target monitor DPI while preserving primary-relative origin
+                    IntPtr hPrimary = MonitorFromPoint(new POINT { X = 0, Y = 0 }, MONITOR_DEFAULTTONEAREST);
+                    double originScaleX = scaleX;
+                    double originScaleY = scaleY;
+                    if (hPrimary != IntPtr.Zero &&
+                        GetDpiForMonitor(hPrimary, MDT_EFFECTIVE_DPI, out uint pDpiX, out uint pDpiY) == 0 &&
+                        pDpiX > 0 && pDpiY > 0)
+                    {
+                        originScaleX = pDpiX / 96.0;
+                        originScaleY = pDpiY / 96.0;
+                    }
 
                     return new Rect(
-                        mi.rcWork.Left / scaleX,
-                        mi.rcWork.Top / scaleY,
+                        mi.rcWork.Left / originScaleX,
+                        mi.rcWork.Top / originScaleY,
                         (mi.rcWork.Right - mi.rcWork.Left) / scaleX,
                         (mi.rcWork.Bottom - mi.rcWork.Top) / scaleY);
                 }

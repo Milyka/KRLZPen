@@ -59,9 +59,20 @@ public sealed class LayerContext
         ActiveLayerIndex = Layers.Count - 1;
         return layer;
     }
+
+    public void DisposeAllItems()
+    {
+        foreach (var layer in Layers)
+        {
+            foreach (var item in layer.Items)
+                item.Dispose();
+            layer.Items.Clear();
+        }
+        Undo.Clear();
+    }
 }
 
-public sealed class LayerManager
+public sealed class LayerManager : IDisposable
 {
     private readonly LayerContext _globalContext = new(IntPtr.Zero);
     private readonly Dictionary<IntPtr, LayerContext> _windowContexts = [];
@@ -157,7 +168,11 @@ public sealed class LayerManager
             return;
 
         foreach (var hwnd in dead)
+        {
+            if (_windowContexts.TryGetValue(hwnd, out var deadCtx))
+                deadCtx.DisposeAllItems();
             _windowContexts.Remove(hwnd);
+        }
     }
 
     // Multi-layer operations inside ActiveContext
@@ -324,5 +339,13 @@ public sealed class LayerManager
             return "Active Window";
         const int maxLen = 20;
         return title.Length <= maxLen ? title : string.Concat(title.AsSpan(0, maxLen - 1), "…");
+    }
+
+    public void Dispose()
+    {
+        _globalContext.DisposeAllItems();
+        foreach (var ctx in _windowContexts.Values)
+            ctx.DisposeAllItems();
+        _windowContexts.Clear();
     }
 }

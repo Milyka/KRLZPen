@@ -276,8 +276,16 @@ public sealed class AuthorSignatureWindow : Window
         }
     }
 
+    public static bool IsSafeExternalUrl(string? url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var uri) &&
+        (string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+         string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase));
+
     public static void OpenExternalUrl(string url)
     {
+        if (!IsSafeExternalUrl(url))
+            return;
+
         try
         {
             Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });

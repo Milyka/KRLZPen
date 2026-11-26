@@ -23,9 +23,8 @@
     <SkipType name="KRLZPen.Core.Interop.NativeMethods" skipFields="true" skipMethods="true" skipProperties="true" />
     <SkipType name="KRLZPen.Core.Interop.FluentBackdropHelper" skipFields="true" skipMethods="true" skipProperties="true" />
 
-    <!-- Preserve JSON settings DTOs and INotifyPropertyChanged model properties -->
+    <!-- Preserve JSON settings DTOs, INotifyPropertyChanged models (AppState, ToolProfile), and JsonStringEnumConverter enums -->
     <SkipNamespace name="KRLZPen.Core.Persistence" />
-    <SkipType name="KRLZPen.Core.Models.AppState" skipProperties="true" skipEvents="true" />
-    <SkipType name="KRLZPen.Core.Models.ToolSizeProfile" skipProperties="true" />
+    <SkipNamespace name="KRLZPen.Core.Models" />
   </Module>
 </Obfuscator>

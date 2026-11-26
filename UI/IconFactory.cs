@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -9,10 +10,20 @@ namespace KRLZPen.UI;
 
 /// <summary>
 /// Crisp uniform monochrome geometric vector icons (zero emojis, zero Unicode glyph hacks).
-/// All 68 shape icons are generated directly from ShapeGeometryBuilder SVG geometry in an 18x18 frame.
+/// All SVG geometries are parsed once and cached frozen for zero per-frame parse overhead.
 /// </summary>
 public static class IconFactory
 {
+    private static readonly ConcurrentDictionary<string, Geometry> FrozenGeometryCache = new(StringComparer.Ordinal);
+
+    private static Geometry ParseFrozenGeometry(string data) =>
+        FrozenGeometryCache.GetOrAdd(data, static key =>
+        {
+            var g = Geometry.Parse(key);
+            if (g.CanFreeze)
+                g.Freeze();
+            return g;
+        });
     public static UIElement CreateToolIcon(ToolType tool, Brush brush, double size = 15)
     {
         if (tool.IsShapeTool())
@@ -64,11 +75,11 @@ public static class IconFactory
         Geometry geo;
         try
         {
-            geo = Geometry.Parse(svg);
+            geo = ParseFrozenGeometry(svg);
         }
         catch
         {
-            geo = Geometry.Parse("M3,9.5 L7.2,13.5 L15,4.8");
+            geo = ParseFrozenGeometry("M3,9.5 L7.2,13.5 L15,4.8");
         }
 
         return new Path
@@ -94,11 +105,11 @@ public static class IconFactory
         Geometry geo;
         try
         {
-            geo = Geometry.Parse(svg);
+            geo = ParseFrozenGeometry(svg);
         }
         catch
         {
-            geo = Geometry.Parse("M3,3 L15,3 L15,15 L3,15 Z");
+            geo = ParseFrozenGeometry("M3,3 L15,3 L15,15 L3,15 Z");
         }
 
         return new Path
@@ -187,7 +198,7 @@ public static class IconFactory
     public static UIElement MakeStrokePath(string data, Brush brush, double size, double thickness) =>
         new Path
         {
-            Data = Geometry.Parse(data),
+            Data = ParseFrozenGeometry(data),
             Stroke = brush,
             StrokeThickness = thickness,
             StrokeStartLineCap = PenLineCap.Round,
@@ -201,7 +212,7 @@ public static class IconFactory
     public static UIElement MakeFillPath(string data, Brush brush, double size) =>
         new Path
         {
-            Data = Geometry.Parse(data),
+            Data = ParseFrozenGeometry(data),
             Fill = brush,
             Width = size,
             Height = size,

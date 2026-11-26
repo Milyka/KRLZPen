@@ -233,7 +233,7 @@ public static class HitTestService
 
         if (shape.FillStyle != ShapeFillStyle.NoFill)
         {
-            using var path = ShapeGeometryBuilder.BuildPath(shape.Kind, r);
+            var path = shape.GetCachedPath();
             return path.Contains(pt.X, pt.Y) || r.Contains(pt);
         }
 
@@ -259,8 +259,20 @@ public static class HitTestService
             return !inner.Contains(pt);
         }
 
-        using var shapePath = ShapeGeometryBuilder.BuildPath(shape.Kind, r);
-        return shapePath.Contains(pt.X, pt.Y) || outer.Contains(pt);
+        // True hollow-outline hit test: only hit near the actual vector stroke, never empty interior space
+        var shapePath = shape.GetCachedPath();
+        using var strokePaint = new SKPaint
+        {
+            Style = SKPaintStyle.Stroke,
+            StrokeWidth = Math.Max(shape.StrokeWidth, 1f) + tol * 2f,
+            StrokeJoin = SKStrokeJoin.Round,
+            StrokeCap = SKStrokeCap.Round
+        };
+        using var hitOutline = new SKPath();
+        if (strokePaint.GetFillPath(shapePath, hitOutline))
+            return hitOutline.Contains(pt.X, pt.Y);
+
+        return false;
     }
 
     private static bool HitTestVectorPath(VectorPathItem item, SKPoint pt)

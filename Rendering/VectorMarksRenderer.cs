@@ -81,11 +81,11 @@ public static class VectorMarksRenderer
 
         if (item.IsVectorMark)
         {
-            DrawVectorMarkItem(canvas, item);
+            DrawVectorMarkItem(canvas, item, item.VectorMark, item.MarkFrame);
             return;
         }
 
-        // Legacy MarkKind compatibility (for older strokes/tests) + Smart Counters
+        // Legacy MarkKind compatibility (read-only — never mutates model properties during render)
         if (item.Kind == MarkKind.StepStamp)
         {
             DrawCounterStamp(canvas, item);
@@ -101,9 +101,7 @@ public static class VectorMarksRenderer
             MarkKind.StarPin => VectorMarkKind.Star,
             _ => VectorMarkKind.Checkmark
         };
-        item.VectorMark = mapped;
-        item.MarkFrame = MarkFrameStyle.SolidCircle;
-        DrawVectorMarkItem(canvas, item);
+        DrawVectorMarkItem(canvas, item, mapped, MarkFrameStyle.SolidCircle);
     }
 
     private static void DrawCounterStamp(SKCanvas canvas, MarkStampItem item)
@@ -268,14 +266,14 @@ public static class VectorMarksRenderer
         canvas.DrawText(text, item.Center.X - tw * 0.5f, ty, font, tp);
     }
 
-    private static void DrawVectorMarkItem(SKCanvas canvas, MarkStampItem item)
+    private static void DrawVectorMarkItem(SKCanvas canvas, MarkStampItem item, VectorMarkKind vectorMark, MarkFrameStyle markFrame)
     {
         float r = Math.Max(9f, item.Radius);
         var bounds = new SKRect(item.Center.X - r, item.Center.Y - r, item.Center.X + r, item.Center.Y + r);
         SKColor iconColor = item.EffectiveColor;
         float iconRadius = r * 0.62f;
 
-        switch (item.MarkFrame)
+        switch (markFrame)
         {
             case MarkFrameStyle.SolidCircle:
                 {
@@ -328,7 +326,7 @@ public static class VectorMarksRenderer
                 break;
         }
 
-        DrawVectorMarkGlyph(canvas, item.VectorMark, item.Center, iconRadius, iconColor, Math.Max(1.8f, iconRadius * 0.18f), drawShadow: item.MarkFrame == MarkFrameStyle.IconOnly, item.Opacity);
+        DrawVectorMarkGlyph(canvas, vectorMark, item.Center, iconRadius, iconColor, Math.Max(1.8f, iconRadius * 0.18f), drawShadow: markFrame == MarkFrameStyle.IconOnly, item.Opacity);
     }
 
     public static void DrawVectorMarkGlyph(

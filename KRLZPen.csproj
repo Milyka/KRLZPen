@@ -21,9 +21,9 @@
     <Copyright>Copyright (c) 2026 KRLZ (Milyka). All rights reserved.</Copyright>
     <Description>High-performance Windows 11 Fluent desktop screen-annotation and vector drawing studio.</Description>
     <RepositoryUrl>https://github.com/Milyka/KRLZPen</RepositoryUrl>
-    <Version>1.0.0</Version>
-    <AssemblyVersion>1.0.0.0</AssemblyVersion>
-    <FileVersion>1.0.0.0</FileVersion>
+    <Version>1.0.1</Version>
+    <AssemblyVersion>1.0.1.0</AssemblyVersion>
+    <FileVersion>1.0.1.0</FileVersion>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
   </PropertyGroup>
 
@@ -43,5 +43,20 @@
     <Resource Include="Assets\krlzpen_icon.png" />
     <Resource Include="Assets\KRLZPen.ico" />
   </ItemGroup>
+
+  <!-- Opt-in MSBuild obfuscation hook: runs on IntermediateAssembly BEFORE ReadyToRun & SingleFile bundling -->
+  <Target Name="ObfuscateIntermediateAssembly" AfterTargets="CoreCompile" Condition="'$(RunObfuscar)' == 'true'">
+    <PropertyGroup>
+      <_ObfIn>$(MSBuildProjectDirectory)\obj\obfuscate-in</_ObfIn>
+      <_ObfOut>$(MSBuildProjectDirectory)\obj\obfuscate-out</_ObfOut>
+    </PropertyGroup>
+    <RemoveDir Directories="$(_ObfIn);$(_ObfOut)" />
+    <MakeDir Directories="$(_ObfIn);$(_ObfOut)" />
+    <Copy SourceFiles="@(IntermediateAssembly)" DestinationFolder="$(_ObfIn)" OverwriteReadOnlyFiles="true" />
+    <Copy SourceFiles="@(ReferencePath)" DestinationFolder="$(_ObfIn)" SkipUnchangedFiles="true" Condition="Exists('%(ReferencePath.Identity)')" />
+    <Exec Command="obfuscar.console &quot;$(MSBuildProjectDirectory)\obfuscar.xml&quot;" WorkingDirectory="$(MSBuildProjectDirectory)" />
+    <Copy SourceFiles="$(_ObfOut)\KRLZPen.dll" DestinationFiles="@(IntermediateAssembly)" OverwriteReadOnlyFiles="true" />
+    <Delete Files="$(_ObfOut)\Mapping.txt" Condition="Exists('$(_ObfOut)\Mapping.txt')" />
+  </Target>
 
 </Project>

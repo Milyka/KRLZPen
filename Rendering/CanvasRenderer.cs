@@ -777,7 +777,7 @@ public sealed class CanvasRenderer
         if (r.Width < 1f && r.Height < 1f)
             return;
 
-        using var path = ShapeGeometryBuilder.BuildPath(shape.Kind, r);
+        var path = shape.GetCachedPath();
 
         if (shape.FillStyle != ShapeFillStyle.NoFill)
         {
@@ -1067,7 +1067,7 @@ public sealed class CanvasRenderer
         using var font = FontCache.CreateFont(item.FontFamilyName, item.FontSize, item.IsBold, item.IsItalic);
         var metrics = font.Metrics;
         float lineHeight = item.FontSize * Math.Clamp(item.LineHeightMultiplier, 1.0f, 2.2f);
-        var lines = formatted.Replace("\r\n", "\n").Split('\n');
+        var lines = item.GetCachedLines();
         float baselineY = bodyBounds.Top + padY - metrics.Ascent;
         float contentW = bodyBounds.Width - padX * 2f;
 
@@ -1944,14 +1944,26 @@ public sealed class CanvasRenderer
         canvas.Translate(cursorLogical.X, cursorLogical.Y);
         canvas.Scale(zoomFactor, zoomFactor);
         canvas.Translate(-cursorLogical.X, -cursorLogical.Y);
+
+        // World-space culling rect for the magnifier lens (skip off-lens items at 60 FPS)
+        float worldHalf = lensRadius / Math.Max(1f, zoomFactor) + 16f;
+        var worldLensRect = new SKRect(
+            cursorLogical.X - worldHalf,
+            cursorLogical.Y - worldHalf,
+            cursorLogical.X + worldHalf,
+            cursorLogical.Y + worldHalf);
+
         for (int li = 0; li < layers.Count; li++)
         {
             if (!layers[li].IsVisible) continue;
             var items = layers[li].Items;
             for (int i = 0; i < items.Count; i++)
-                DrawItem(canvas, items[i]);
+            {
+                if (ItemIntersectsMagnifierRect(items[i], worldLensRect))
+                    DrawItem(canvas, items[i]);
+            }
         }
-        if (previewItem is not null)
+        if (previewItem is not null && ItemIntersectsMagnifierRect(previewItem, worldLensRect))
             DrawItem(canvas, previewItem);
         canvas.Restore();
 
@@ -1978,6 +1990,21 @@ public sealed class CanvasRenderer
         canvas.DrawCircle(cursorLogical.X, cursorLogical.Y, lensRadius, outerRing);
         using var innerRing = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 1.25f, Color = new SKColor(255, 255, 255, 210) };
         canvas.DrawCircle(cursorLogical.X, cursorLogical.Y, lensRadius - 1.2f, innerRing);
+    }
+
+    private static bool ItemIntersectsMagnifierRect(CanvasItem item, SKRect worldLensRect)
+    {
+        var b = item.GetBounds();
+        if (b.IsEmpty)
+            return false;
+
+        if (Math.Abs(item.RotationDegrees) < 1e-4)
+            return b.IntersectsWith(worldLensRect);
+
+        // Conservative bounding circle for rotated items (cheap and never culls visible rotated corners)
+        float halfDiag = MathF.Sqrt(b.Width * b.Width + b.Height * b.Height) * 0.5f + 4f;
+        var rotatedAabb = new SKRect(b.MidX - halfDiag, b.MidY - halfDiag, b.MidX + halfDiag, b.MidY + halfDiag);
+        return rotatedAabb.IntersectsWith(worldLensRect);
     }
 
     private static void DrawScreenshotSelection(SKCanvas canvas, float w, float h, SKRect rect)

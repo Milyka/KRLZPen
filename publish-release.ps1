@@ -3,8 +3,10 @@
     Hardened single-file ReadyToRun win-x64 release builder for KRLZ Pen.
 .DESCRIPTION
     Publishes a stripped, self-contained single-file KRLZPen.exe into dist/,
-    optionally applies Obfuscar symbol hardening (-Obfuscate), packages
-    dist\KRLZPen-win-x64.zip, and writes dist\SHA256SUMS.txt.
+    optionally applies Obfuscar symbol hardening (-Obfuscate) via MSBuild's
+    AfterTargets="CoreCompile" hook (so ReadyToRun & SingleFile bundle the
+    obfuscated assembly directly), packages dist\KRLZPen-win-x64.zip, and
+    writes dist\SHA256SUMS.txt.
 .EXAMPLE
     .\publish-release.ps1
     .\publish-release.ps1 -Obfuscate
@@ -40,36 +42,11 @@ if ($Obfuscate) {
     if (-not $obfCmd) {
         throw "Obfuscar CLI ('obfuscar.console') not found on PATH. Install via: dotnet tool install --global Obfuscar.GlobalTool"
     }
-
-    Write-Host '[1/4] Building Release intermediate for Obfuscar hardening...' -ForegroundColor Yellow
-    dotnet build $csproj -c Release -r win-x64 --no-incremental
-    if ($LASTEXITCODE -ne 0) { throw "Release build failed with exit code $LASTEXITCODE" }
-
-    $obfIn = Join-Path $repoRoot 'obj\obfuscate-in'
-    $obfOut = Join-Path $repoRoot 'obj\obfuscate-out'
-    if (Test-Path $obfIn) { Remove-Item $obfIn -Recurse -Force }
-    if (Test-Path $obfOut) { Remove-Item $obfOut -Recurse -Force }
-    New-Item -ItemType Directory -Path $obfIn -Force | Out-Null
-    New-Item -ItemType Directory -Path $obfOut -Force | Out-Null
-
-    $relBin = Join-Path $repoRoot 'bin\Release\net10.0-windows10.0.19041.0\win-x64'
-    Copy-Item (Join-Path $relBin '*') $obfIn -Recurse -Force
-
-    Write-Host '[2/4] Running Obfuscar (obfuscar.xml)...' -ForegroundColor Yellow
-    Push-Location $repoRoot
-    try {
-        & obfuscar.console (Join-Path $repoRoot 'obfuscar.xml')
-        if ($LASTEXITCODE -ne 0) { throw "Obfuscar failed with exit code $LASTEXITCODE" }
-    }
-    finally {
-        Pop-Location
-    }
-
-    Copy-Item (Join-Path $obfOut 'KRLZPen.dll') (Join-Path $relBin 'KRLZPen.dll') -Force
-    Remove-Item (Join-Path $obfOut 'Mapping.txt') -Force -ErrorAction SilentlyContinue
+    Write-Host '[1/2] Publishing single-file ReadyToRun win-x64 binary WITH Obfuscar hardening (PDBs stripped)...' -ForegroundColor Yellow
+} else {
+    Write-Host '[1/2] Publishing single-file ReadyToRun win-x64 binary (PDBs stripped)...' -ForegroundColor Yellow
 }
 
-Write-Host '[3/4] Publishing single-file ReadyToRun win-x64 binary (PDBs stripped)...' -ForegroundColor Yellow
 $publishArgs = @(
     'publish', $csproj,
     '-c', 'Release',
@@ -83,6 +60,10 @@ $publishArgs = @(
     '-p:DebugSymbols=false',
     '-p:DebugType=None'
 )
+if ($Obfuscate) {
+    $publishArgs += '-p:RunObfuscar=true'
+}
+
 & dotnet @publishArgs
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
 
@@ -98,7 +79,7 @@ $exeDist = Join-Path $distDir 'KRLZPen.exe'
 Copy-Item $exeStage $exeDist -Force
 
 # Assemble clean zip package (exe + LICENSE + README.md)
-Write-Host '[4/4] Packaging dist\KRLZPen-win-x64.zip and SHA256SUMS.txt...' -ForegroundColor Yellow
+Write-Host '[2/2] Packaging dist\KRLZPen-win-x64.zip and SHA256SUMS.txt...' -ForegroundColor Yellow
 $zipBundleDir = Join-Path $repoRoot 'obj\zip-bundle'
 if (Test-Path $zipBundleDir) { Remove-Item $zipBundleDir -Recurse -Force }
 New-Item -ItemType Directory -Path $zipBundleDir -Force | Out-Null

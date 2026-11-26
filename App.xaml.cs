@@ -299,6 +299,7 @@ public partial class App : Application
         _hotkeyManager?.Dispose();
         _windowTracker?.Dispose();
         _screenCapture?.Dispose();
+        _layerManager?.Dispose();
         _authorSignatureWindow?.Close();
         _sideSlidersWindow?.Close();
         _popoverWindow?.Close();

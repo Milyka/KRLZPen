@@ -1,4 +1,5 @@
 using System.Globalization;
+using KRLZPen.Core.Interop;
 using KRLZPen.Rendering;
 using SkiaSharp;
 
@@ -115,7 +116,7 @@ public enum MarkKind
     StarPin
 }
 
-public abstract class CanvasItem
+public abstract class CanvasItem : IDisposable
 {
     public Guid Id { get; } = Guid.NewGuid();
     public SKColor Color { get; set; }
@@ -135,6 +136,7 @@ public abstract class CanvasItem
     public abstract object CaptureSnapshot();
     public abstract void RestoreSnapshot(object snapshot);
     public virtual void InvalidateGeometry() { }
+    public virtual void Dispose() { }
 
     public SKPoint GetCenter()
     {
@@ -234,6 +236,11 @@ public sealed class FreehandStrokeItem : CanvasItem
     {
         CachedRibbonPath = null;
         _boundsDirty = true;
+    }
+
+    public override void Dispose()
+    {
+        CachedRibbonPath = null;
     }
 
     public override SKRect GetBounds()
@@ -463,10 +470,42 @@ public sealed class LineShapeItem : CanvasItem
 
 public sealed class GeometricShapeItem : CanvasItem
 {
+    private SKPath? _cachedPath;
+    private GeometricShapeKind _cachedPathKind;
+    private SKRect _cachedPathRect;
+
     public GeometricShapeKind Kind { get; set; } = GeometricShapeKind.Rectangle;
     public SKRect Rect { get; set; }
     public ShapeOutlineStyle OutlineStyle { get; set; } = ShapeOutlineStyle.Solid;
     public ShapeFillStyle FillStyle { get; set; } = ShapeFillStyle.NoFill;
+
+    /// <summary>
+    /// Returns a cached SKPath for (Kind, Rect.Standardized), avoiding per-frame SKPath.Op boolean ops.
+    /// </summary>
+    public SKPath GetCachedPath()
+    {
+        var norm = Rect.Standardized;
+        if (_cachedPath is not null && _cachedPathKind == Kind && _cachedPathRect == norm)
+            return _cachedPath;
+
+        _cachedPath?.Dispose();
+        _cachedPath = ShapeGeometryBuilder.BuildPath(Kind, norm);
+        _cachedPathKind = Kind;
+        _cachedPathRect = norm;
+        return _cachedPath;
+    }
+
+    public override void InvalidateGeometry()
+    {
+        _cachedPath?.Dispose();
+        _cachedPath = null;
+    }
+
+    public override void Dispose()
+    {
+        _cachedPath?.Dispose();
+        _cachedPath = null;
+    }
 
     public override SKRect GetBounds()
     {
@@ -975,6 +1014,22 @@ public sealed class BlurRedactItem : CanvasItem
         BrushDiameter = snap.BrushDiameter;
         BrushPoints.Clear();
         BrushPoints.AddRange(snap.BrushPoints);
+
+        // If undoing/redoing out of SolidBar back to Pixelate/FrostedBlur/Freehand, immediately restore the processed bitmap
+        if (Mode != RedactMode.SolidBar && _redactedBitmap is null && _rawCaptureBitmap is not null)
+        {
+            RedactedBitmap = ScreenCaptureService.CreateProcessedRedactBitmap(
+                _rawCaptureBitmap,
+                Mode,
+                FreehandEffect,
+                Strength);
+        }
+    }
+
+    public override void Dispose()
+    {
+        RawCaptureBitmap = null;
+        RedactedBitmap = null;
     }
 
     private sealed record RedactSnapshot(
@@ -1061,10 +1116,40 @@ public sealed class TextCalloutItem : CanvasItem
         _ => (PaddingX, PaddingY, 0f)
     };
 
-    public SKSize MeasureTextBlock()
+    private readonly record struct TextLayoutKey(
+        string Text,
+        TextStylePreset Preset,
+        string FontFamilyName,
+        float FontSize,
+        bool IsBold,
+        bool IsItalic,
+        TextCaseMode CaseMode,
+        float LetterSpacing,
+        float LineHeightMultiplier);
+
+    private TextLayoutKey _cachedLayoutKey;
+    private bool _hasLayoutCache;
+    private string[] _cachedLines = [string.Empty];
+    private SKSize _cachedBlockSize;
+
+    private void EnsureLayoutCache()
     {
+        var key = new TextLayoutKey(
+            Text ?? string.Empty,
+            Preset,
+            FontFamilyName,
+            FontSize,
+            IsBold,
+            IsItalic,
+            CaseMode,
+            LetterSpacing,
+            LineHeightMultiplier);
+
+        if (_hasLayoutCache && _cachedLayoutKey == key)
+            return;
+
+        string[] lines = GetFormattedText().Replace("\r\n", "\n").Split('\n');
         using var font = FontCache.CreateFont(FontFamilyName, FontSize, IsBold, IsItalic);
-        var lines = GetFormattedText().Replace("\r\n", "\n").Split('\n');
         float maxW = 36f;
         foreach (var line in lines)
         {
@@ -1075,7 +1160,23 @@ public sealed class TextCalloutItem : CanvasItem
         float lineHeight = FontSize * Math.Clamp(LineHeightMultiplier, 1.0f, 2.2f);
         float totalH = Math.Max(lineHeight, lines.Length * lineHeight);
         var (padX, padY, tailExtra) = GetPadding();
-        return new SKSize(maxW + padX * 2f, totalH + padY * 2f + tailExtra);
+
+        _cachedLines = lines;
+        _cachedBlockSize = new SKSize(maxW + padX * 2f, totalH + padY * 2f + tailExtra);
+        _cachedLayoutKey = key;
+        _hasLayoutCache = true;
+    }
+
+    public string[] GetCachedLines()
+    {
+        EnsureLayoutCache();
+        return _cachedLines;
+    }
+
+    public SKSize MeasureTextBlock()
+    {
+        EnsureLayoutCache();
+        return _cachedBlockSize;
     }
 
     public override SKRect GetBounds()

@@ -32,9 +32,11 @@ public partial class OverlayWindow : Window
     private readonly List<SKPoint> _rawStrokeHistory = [];
 
     private IntPtr _hwnd;
+    private HwndSource? _hwndSource;
     private bool _isAnimationLoopRunning;
     private double _lastFrameTime;
     private double _lastLiveRedactTime;
+    private readonly HashSet<Guid> _liveRedactInFlight = [];
 
     // Active drawing state
     private bool _isPointerDown;
@@ -143,8 +145,8 @@ public partial class OverlayWindow : Window
     private void OnSourceInitialized(object? sender, EventArgs e)
     {
         _hwnd = new WindowInteropHelper(this).Handle;
-        var source = HwndSource.FromHwnd(_hwnd);
-        source?.AddHook(WndProc);
+        _hwndSource = HwndSource.FromHwnd(_hwnd);
+        _hwndSource?.AddHook(WndProc);
 
         SyncVirtualScreenBounds();
         UpdateWindowInteractivity();
@@ -153,6 +155,8 @@ public partial class OverlayWindow : Window
     private void OnWindowClosed(object? sender, EventArgs e)
     {
         StopAnimationLoop();
+        _hwndSource?.RemoveHook(WndProc);
+        _hwndSource = null;
         _eyedropperBitmap?.Dispose();
         _eyedropperBitmap = null;
         _state.StateVisualChanged -= OnStateVisualChanged;
@@ -1593,9 +1597,7 @@ public partial class OverlayWindow : Window
     {
         if (redact.Mode == RedactMode.SolidBar)
         {
-            redact.RawCaptureBitmap?.Dispose();
-            redact.RawCaptureBitmap = null;
-            redact.RedactedBitmap?.Dispose();
+            // Keep RawCaptureBitmap intact so pressing Ctrl+Z restores Pixelate/FrostedBlur instantaneously
             redact.RedactedBitmap = null;
             return;
         }
@@ -1629,9 +1631,7 @@ public partial class OverlayWindow : Window
                         redact.Mode,
                         redact.FreehandEffect,
                         redact.Strength);
-                    redact.RawCaptureBitmap?.Dispose();
                     redact.RawCaptureBitmap = raw;
-                    redact.RedactedBitmap?.Dispose();
                     redact.RedactedBitmap = processed;
                 }
             }
@@ -1644,6 +1644,81 @@ public partial class OverlayWindow : Window
         catch (Exception ex)
         {
             CrashLogger.LogException("PopulateBlurRedactBitmap", ex);
+        }
+    }
+
+    /// <summary>
+    /// Captures the underlying desktop region and offloads heavy Pixelate/Gaussian blur processing
+    /// to a background worker thread with double-buffered swap back on the UI thread (keeps 60 FPS smooth).
+    /// </summary>
+    private void ScheduleLiveRedactRefresh(BlurRedactItem redact)
+    {
+        if (PresentationSource.FromVisual(this) is null || _hwnd == IntPtr.Zero)
+            return;
+
+        if (!_liveRedactInFlight.Add(redact.Id))
+            return;
+
+        try
+        {
+            var r = redact.Rect.Standardized;
+            var tlPhys = PointToScreen(new Point(r.Left, r.Top));
+            var brPhys = PointToScreen(new Point(r.Right, r.Bottom));
+            int px = (int)Math.Round(tlPhys.X);
+            int py = (int)Math.Round(tlPhys.Y);
+            int pw = Math.Max(4, (int)Math.Round(brPhys.X - tlPhys.X));
+            int ph = Math.Max(4, (int)Math.Round(brPhys.Y - tlPhys.Y));
+
+            var mode = redact.Mode;
+            var freehandEffect = redact.FreehandEffect;
+            float strength = redact.Strength;
+
+            _ = Task.Run(() =>
+            {
+                SKBitmap? raw = null;
+                SKBitmap? processed = null;
+                try
+                {
+                    raw = ScreenCaptureService.CaptureDesktopRegion(px, py, pw, ph);
+                    if (raw is not null)
+                        processed = ScreenCaptureService.CreateProcessedRedactBitmap(raw, mode, freehandEffect, strength);
+                }
+                catch
+                {
+                    raw?.Dispose();
+                    raw = null;
+                    processed?.Dispose();
+                    processed = null;
+                }
+
+                Dispatcher.BeginInvoke(() =>
+                {
+                    _liveRedactInFlight.Remove(redact.Id);
+                    if (!IsLoaded)
+                    {
+                        raw?.Dispose();
+                        processed?.Dispose();
+                        return;
+                    }
+
+                    if (raw is not null && processed is not null && redact.Mode != RedactMode.SolidBar)
+                    {
+                        redact.RawCaptureBitmap = raw;
+                        redact.RedactedBitmap = processed;
+                        SkiaCanvas.InvalidateVisual();
+                    }
+                    else
+                    {
+                        raw?.Dispose();
+                        processed?.Dispose();
+                    }
+                });
+            });
+        }
+        catch (Exception ex)
+        {
+            _liveRedactInFlight.Remove(redact.Id);
+            CrashLogger.LogException("ScheduleLiveRedactRefresh", ex);
         }
     }
 
@@ -2199,6 +2274,13 @@ public partial class OverlayWindow : Window
         });
     }
 
+    private static SolidColorBrush MakeFrozenBrush(Color color)
+    {
+        var b = new SolidColorBrush(color);
+        b.Freeze();
+        return b;
+    }
+
     private void SyncInlineEditorStyle()
     {
         if (_textEditorBox is null || _textEditorBorder is null)
@@ -2209,6 +2291,7 @@ public partial class OverlayWindow : Window
         var wpfColor = Color.FromRgb(skColor.Red, skColor.Green, skColor.Blue);
         var wpfFill = Color.FromRgb(fillCol.Red, fillCol.Green, fillCol.Blue);
         byte bgAlpha = (byte)Math.Clamp((int)(_state.TextBackgroundOpacity * _state.EffectiveAlpha), 0, 255);
+        var fgBrush = MakeFrozenBrush(wpfColor);
 
         _textEditorBox.FontFamily = new FontFamily(_state.TextFontFamily);
         _textEditorBox.FontSize = _state.TextFontSize;
@@ -2233,62 +2316,63 @@ public partial class OverlayWindow : Window
         {
             case TextStylePreset.VividBadge:
             case TextStylePreset.BannerHeader:
-                _textEditorBorder.Background = new SolidColorBrush(Color.FromArgb(bgAlpha > 0 ? bgAlpha : (byte)255, wpfFill.R, wpfFill.G, wpfFill.B));
+                _textEditorBorder.Background = MakeFrozenBrush(Color.FromArgb(bgAlpha > 0 ? bgAlpha : (byte)255, wpfFill.R, wpfFill.G, wpfFill.B));
                 _textEditorBorder.BorderBrush = Brushes.White;
                 _textEditorBorder.BorderThickness = new Thickness(1);
                 _textEditorBorder.Padding = new Thickness(TextCalloutItem.PaddingX - 2, TextCalloutItem.PaddingY - 2, TextCalloutItem.PaddingX - 2, TextCalloutItem.PaddingY - 2);
                 float lum = (0.299f * fillCol.Red + 0.587f * fillCol.Green + 0.114f * fillCol.Blue) / 255f;
-                var fg = lum > 0.60f ? Color.FromRgb(0x11, 0x12, 0x15) : Colors.White;
-                _textEditorBox.Foreground = new SolidColorBrush(fg);
-                _textEditorBox.CaretBrush = new SolidColorBrush(fg);
+                var contrastBrush = MakeFrozenBrush(lum > 0.60f ? Color.FromRgb(0x11, 0x12, 0x15) : Colors.White);
+                _textEditorBox.Foreground = contrastBrush;
+                _textEditorBox.CaretBrush = contrastBrush;
                 break;
 
             case TextStylePreset.StickyNote:
-                _textEditorBorder.Background = new SolidColorBrush(Color.FromArgb(bgAlpha > 0 ? bgAlpha : (byte)245, 0xFE, 0xF0, 0x8A));
-                _textEditorBorder.BorderBrush = new SolidColorBrush(Color.FromRgb(0xEA, 0xC9, 0x4B));
+                _textEditorBorder.Background = MakeFrozenBrush(Color.FromArgb(bgAlpha > 0 ? bgAlpha : (byte)245, 0xFE, 0xF0, 0x8A));
+                _textEditorBorder.BorderBrush = MakeFrozenBrush(Color.FromRgb(0xEA, 0xC9, 0x4B));
                 _textEditorBorder.BorderThickness = new Thickness(1.2);
                 _textEditorBorder.Padding = new Thickness(TextCalloutItem.PaddingX, TextCalloutItem.PaddingY, TextCalloutItem.PaddingX, TextCalloutItem.PaddingY);
-                _textEditorBox.Foreground = new SolidColorBrush(Color.FromRgb(0x18, 0x1A, 0x20));
-                _textEditorBox.CaretBrush = new SolidColorBrush(Color.FromRgb(0x18, 0x1A, 0x20));
+                var noteInk = MakeFrozenBrush(Color.FromRgb(0x18, 0x1A, 0x20));
+                _textEditorBox.Foreground = noteInk;
+                _textEditorBox.CaretBrush = noteInk;
                 break;
 
             case TextStylePreset.Keycap:
-                _textEditorBorder.Background = new SolidColorBrush(Color.FromArgb(bgAlpha > 0 ? bgAlpha : (byte)245, 0x23, 0x26, 0x31));
-                _textEditorBorder.BorderBrush = new SolidColorBrush(Color.FromRgb(0x4A, 0x50, 0x64));
+                _textEditorBorder.Background = MakeFrozenBrush(Color.FromArgb(bgAlpha > 0 ? bgAlpha : (byte)245, 0x23, 0x26, 0x31));
+                _textEditorBorder.BorderBrush = MakeFrozenBrush(Color.FromRgb(0x4A, 0x50, 0x64));
                 _textEditorBorder.BorderThickness = new Thickness(1.5, 1.5, 1.5, 3.5);
                 _textEditorBorder.Padding = new Thickness(TextCalloutItem.PaddingX - 2, TextCalloutItem.PaddingY - 2, TextCalloutItem.PaddingX - 2, TextCalloutItem.PaddingY - 2);
-                _textEditorBox.Foreground = new SolidColorBrush(wpfColor);
-                _textEditorBox.CaretBrush = new SolidColorBrush(wpfColor);
+                _textEditorBox.Foreground = fgBrush;
+                _textEditorBox.CaretBrush = fgBrush;
                 break;
 
             case TextStylePreset.CodeSnippet:
-                _textEditorBorder.Background = new SolidColorBrush(Color.FromArgb(bgAlpha > 0 ? bgAlpha : (byte)240, 0x0D, 0x0F, 0x14));
-                _textEditorBorder.BorderBrush = new SolidColorBrush(wpfColor);
+                _textEditorBorder.Background = MakeFrozenBrush(Color.FromArgb(bgAlpha > 0 ? bgAlpha : (byte)240, 0x0D, 0x0F, 0x14));
+                _textEditorBorder.BorderBrush = fgBrush;
                 _textEditorBorder.BorderThickness = new Thickness(4, 1, 1, 1);
                 _textEditorBorder.Padding = new Thickness(TextCalloutItem.PaddingX, TextCalloutItem.PaddingY, TextCalloutItem.PaddingX, TextCalloutItem.PaddingY);
-                _textEditorBox.Foreground = new SolidColorBrush(wpfColor);
-                _textEditorBox.CaretBrush = new SolidColorBrush(wpfColor);
+                _textEditorBox.Foreground = fgBrush;
+                _textEditorBox.CaretBrush = fgBrush;
                 break;
 
             case TextStylePreset.Plain:
             case TextStylePreset.BoldVideoTitle:
             case TextStylePreset.NeonGlow:
             case TextStylePreset.WatermarkStamp:
-                _textEditorBorder.Background = new SolidColorBrush(Color.FromArgb(Math.Max((byte)35, bgAlpha), 0x11, 0x12, 0x15));
-                _textEditorBorder.BorderBrush = new SolidColorBrush(Color.FromArgb(145, 0x6E, 0x56, 0xCF));
+                _textEditorBorder.Background = MakeFrozenBrush(Color.FromArgb(Math.Max((byte)35, bgAlpha), 0x11, 0x12, 0x15));
+                _textEditorBorder.BorderBrush = MakeFrozenBrush(Color.FromArgb(145, 0x6E, 0x56, 0xCF));
                 _textEditorBorder.BorderThickness = new Thickness(1);
                 _textEditorBorder.Padding = new Thickness(6, 4, 6, 4);
-                _textEditorBox.Foreground = new SolidColorBrush(wpfColor);
-                _textEditorBox.CaretBrush = new SolidColorBrush(wpfColor);
+                _textEditorBox.Foreground = fgBrush;
+                _textEditorBox.CaretBrush = fgBrush;
                 break;
 
             default:
-                _textEditorBorder.Background = new SolidColorBrush(Color.FromArgb(bgAlpha > 0 ? bgAlpha : (byte)224, 0x11, 0x12, 0x15));
-                _textEditorBorder.BorderBrush = new SolidColorBrush(wpfColor);
+                _textEditorBorder.Background = MakeFrozenBrush(Color.FromArgb(bgAlpha > 0 ? bgAlpha : (byte)224, 0x11, 0x12, 0x15));
+                _textEditorBorder.BorderBrush = fgBrush;
                 _textEditorBorder.BorderThickness = new Thickness(1.5);
                 _textEditorBorder.Padding = new Thickness(TextCalloutItem.PaddingX - 2, TextCalloutItem.PaddingY - 2, TextCalloutItem.PaddingX - 2, TextCalloutItem.PaddingY - 2);
-                _textEditorBox.Foreground = new SolidColorBrush(wpfColor);
-                _textEditorBox.CaretBrush = new SolidColorBrush(wpfColor);
+                _textEditorBox.Foreground = fgBrush;
+                _textEditorBox.CaretBrush = fgBrush;
                 break;
         }
     }
@@ -2461,8 +2545,7 @@ public partial class OverlayWindow : Window
                         liveRedact.IsLiveCapture &&
                         liveRedact.Mode != RedactMode.SolidBar)
                     {
-                        PopulateBlurRedactBitmap(liveRedact);
-                        needsRedraw = true;
+                        ScheduleLiveRedactRefresh(liveRedact);
                     }
                 }
             }
