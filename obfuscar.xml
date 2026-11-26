@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Obfuscator>
+  <Var name="InPath" value=".\obj\obfuscate-in" />
+  <Var name="OutPath" value=".\obj\obfuscate-out" />
+  <Var name="KeepPublicApi" value="false" />
+  <Var name="HidePrivateApi" value="true" />
+  <Var name="RenameProperties" value="false" />
+  <Var name="RenameEvents" value="false" />
+  <Var name="RenameFields" value="true" />
+  <Var name="UseUnicodeNames" value="false" />
+  <Var name="HideStrings" value="true" />
+  <Var name="OptimizeMethods" value="true" />
+  <Var name="SuppressIldasm" value="true" />
+  <Var name="AnalyzeXaml" value="true" />
+
+  <Module file="$(InPath)\KRLZPen.dll">
+    <!-- Preserve WPF entry point, XAML windows, attached properties, and data bindings -->
+    <SkipNamespace name="KRLZPen" />
+    <SkipNamespace name="KRLZPen.UI" />
+    <SkipNamespace name="KRLZPen.UI.Popovers" />
+
+    <!-- Preserve Win32 P/Invoke structs, delegates, and interop layouts -->
+    <SkipType name="KRLZPen.Core.Interop.NativeMethods" skipFields="true" skipMethods="true" skipProperties="true" />
+    <SkipType name="KRLZPen.Core.Interop.FluentBackdropHelper" skipFields="true" skipMethods="true" skipProperties="true" />
+
+    <!-- Preserve JSON settings DTOs and INotifyPropertyChanged model properties -->
+    <SkipNamespace name="KRLZPen.Core.Persistence" />
+    <SkipType name="KRLZPen.Core.Models.AppState" skipProperties="true" skipEvents="true" />
+    <SkipType name="KRLZPen.Core.Models.ToolSizeProfile" skipProperties="true" />
+  </Module>
+</Obfuscator>

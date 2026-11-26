@@ -1,0 +1,47 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\KRLZPen.ico</ApplicationIcon>
+
+    <!-- Official PE & Assembly Metadata -->
+    <AssemblyName>KRLZPen</AssemblyName>
+    <RootNamespace>KRLZPen</RootNamespace>
+    <Product>KRLZ Pen</Product>
+    <AssemblyTitle>KRLZ Pen — Desktop Annotation Studio</AssemblyTitle>
+    <Authors>KRLZ (Milyka)</Authors>
+    <Company>KRLZ (Milyka)</Company>
+    <Copyright>Copyright (c) 2026 KRLZ (Milyka). All rights reserved.</Copyright>
+    <Description>High-performance Windows 11 Fluent desktop screen-annotation and vector drawing studio.</Description>
+    <RepositoryUrl>https://github.com/Milyka/KRLZPen</RepositoryUrl>
+    <Version>1.0.0</Version>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <FileVersion>1.0.0.0</FileVersion>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+      <_Parameter1>BuildTimestampUtc</_Parameter1>
+      <_Parameter2>$([System.DateTime]::UtcNow.ToString("yyyy-MM-dd HH:mm:ss 'UTC'"))</_Parameter2>
+    </AssemblyAttribute>
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="SkiaSharp" Version="3.119.0" />
+    <PackageReference Include="SkiaSharp.Views.WPF" Version="3.119.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets\krlzpen_icon.png" />
+    <Resource Include="Assets\KRLZPen.ico" />
+  </ItemGroup>
+
+</Project>

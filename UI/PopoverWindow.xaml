@@ -1,0 +1,41 @@
+<Window x:Class="KRLZPen.UI.PopoverWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
+        Title="KRLZ Pen Popover"
+        WindowStyle="None"
+        AllowsTransparency="False"
+        Background="Transparent"
+        Topmost="True"
+        ShowInTaskbar="False"
+        ResizeMode="NoResize"
+        SizeToContent="WidthAndHeight"
+        Focusable="True"
+        ShowActivated="False"
+        UseLayoutRounding="True">
+    <shell:WindowChrome.WindowChrome>
+        <shell:WindowChrome GlassFrameThickness="-1"
+                            CaptionHeight="0"
+                            ResizeBorderThickness="0"
+                            CornerRadius="0"
+                            UseAeroCaptionButtons="False" />
+    </shell:WindowChrome.WindowChrome>
+
+    <Border x:Name="CardBorder"
+            Margin="0"
+            Background="{DynamicResource FluentAcrylicTint}"
+            BorderBrush="{DynamicResource FluentElevationRim}"
+            BorderThickness="1"
+            CornerRadius="8"
+            Padding="12"
+            ClipToBounds="True">
+        <ContentPresenter x:Name="PopoverHost" RenderTransformOrigin="0,0.25">
+            <ContentPresenter.RenderTransform>
+                <TransformGroup>
+                    <ScaleTransform x:Name="HostScale" ScaleX="1" ScaleY="1" />
+                    <TranslateTransform x:Name="HostTranslate" X="0" Y="0" />
+                </TransformGroup>
+            </ContentPresenter.RenderTransform>
+        </ContentPresenter>
+    </Border>
+</Window>

@@ -1,0 +1,240 @@
+<Window x:Class="KRLZPen.UI.ToolbarWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
+        Title="KRLZ Pen"
+        Icon="pack://application:,,,/Assets/KRLZPen.ico"
+        WindowStyle="None"
+        AllowsTransparency="False"
+        Background="Transparent"
+        Topmost="True"
+        ShowInTaskbar="False"
+        ResizeMode="NoResize"
+        SizeToContent="Height"
+        Width="48"
+        MinWidth="36"
+        MinHeight="36"
+        Focusable="False"
+        ShowActivated="False"
+        UseLayoutRounding="True"
+        ContextMenuOpening="OnSuppressContextMenu">
+    <shell:WindowChrome.WindowChrome>
+        <shell:WindowChrome GlassFrameThickness="-1"
+                            CaptionHeight="0"
+                            ResizeBorderThickness="0"
+                            CornerRadius="0"
+                            UseAeroCaptionButtons="False" />
+    </shell:WindowChrome.WindowChrome>
+
+    <Border x:Name="OuterShell"
+            Margin="0"
+            Background="{DynamicResource FluentAcrylicTint}"
+            BorderBrush="{DynamicResource FluentElevationRim}"
+            BorderThickness="1"
+            CornerRadius="8"
+            Padding="5">
+        <StackPanel x:Name="RootStack" Orientation="Vertical" HorizontalAlignment="Center" VerticalAlignment="Center">
+            <!-- Compact Fluent Drag Grip -->
+            <Border x:Name="DragGrip"
+                    Background="Transparent"
+                    Cursor="SizeAll"
+                    Padding="4,2"
+                    Margin="0,0,0,3"
+                    ToolTip="Drag dock (zero drag lag, never steals focus)"
+                    MouseLeftButtonDown="OnDragGripMouseDown"
+                    MouseMove="OnDragGripMouseMove"
+                    MouseLeftButtonUp="OnDragGripMouseUp">
+                <Path x:Name="GripPath"
+                      Data="M2,2 A1.2,1.2 0 1 1 2,4.4 A1.2,1.2 0 1 1 2,2 M7,2 A1.2,1.2 0 1 1 7,4.4 A1.2,1.2 0 1 1 7,2 M12,2 A1.2,1.2 0 1 1 12,4.4 A1.2,1.2 0 1 1 12,2"
+                      Fill="{DynamicResource FluentTextMuted}"
+                      Width="14"
+                      Height="4.5"
+                      Stretch="Uniform" />
+            </Border>
+
+            <!-- 1. Draw / Click-Through Status Pill Button -->
+            <Button x:Name="BtnMode"
+                    Style="{StaticResource DockIconButton}"
+                    Click="OnToggleModeClick"
+                    ToolTip="Draw Mode ON · Left-click: Click-Through (Ctrl+Shift+D)">
+                <Border x:Name="ModePill"
+                        Width="26" Height="20"
+                        CornerRadius="10"
+                        Background="{DynamicResource FluentDangerSoft}"
+                        BorderBrush="{DynamicResource FluentDanger}"
+                        BorderThickness="1">
+                    <Grid>
+                        <Ellipse x:Name="ModeHalo" Width="13" Height="13" Fill="#3CFF5F6D" />
+                        <Ellipse x:Name="ModeDot" Width="7.5" Height="7.5" Fill="{DynamicResource FluentDanger}" />
+                    </Grid>
+                </Border>
+            </Button>
+
+            <Border x:Name="Sep1" Width="20" Height="1" Background="{DynamicResource FluentDivider}" Margin="0,4" />
+
+            <!-- 2. Select / Move / Rotate / Flip -->
+            <Button x:Name="BtnSelect"
+                    Style="{StaticResource DockIconButton}"
+                    Click="OnSelectToolClick"
+                    ToolTip="Select, Resize, Rotate &amp; Flip · Left-click: Use (Ctrl+Shift+1)" />
+
+            <!-- 3. Pencil (Standard / Sketch / Ribbon) -->
+            <Button x:Name="BtnPencil"
+                    Style="{StaticResource DockOptionButton}"
+                    Click="OnPencilButtonClick"
+                    PreviewMouseRightButtonDown="OnRightButtonDownSuppress"
+                    PreviewMouseRightButtonUp="OnPencilRightClick"
+                    ToolTip="Pencil · Left-click: Use · Right-click: Options (Ctrl+Shift+2)" />
+
+            <!-- 4. Paint Brush (7 Artistic Brushes) -->
+            <Button x:Name="BtnPaintBrush"
+                    Style="{StaticResource DockOptionButton}"
+                    Click="OnPaintBrushButtonClick"
+                    PreviewMouseRightButtonDown="OnRightButtonDownSuppress"
+                    PreviewMouseRightButtonUp="OnPaintBrushRightClick"
+                    ToolTip="Paint Brush · Left-click: Use · Right-click: Options (Ctrl+Shift+3)" />
+
+            <!-- 4. Two-Mode Eraser -->
+            <Button x:Name="BtnEraser"
+                    Style="{StaticResource DockOptionButton}"
+                    Click="OnEraserButtonClick"
+                    PreviewMouseRightButtonDown="OnRightButtonDownSuppress"
+                    PreviewMouseRightButtonUp="OnEraserRightClick"
+                    ToolTip="Eraser · Left-click: Use · Right-click: Eraser Modes" />
+
+            <!-- 5. 68 Vector Forms / Shapes -->
+            <Button x:Name="BtnForms"
+                    Style="{StaticResource DockOptionButton}"
+                    Click="OnFormsButtonClick"
+                    PreviewMouseRightButtonDown="OnRightButtonDownSuppress"
+                    PreviewMouseRightButtonUp="OnFormsRightClick"
+                    ToolTip="68 Shapes &amp; Diagrams · Left-click: Use · Right-click: Options (Ctrl+Shift+4 / 5)" />
+
+            <!-- 6. Marks, Stamps & Blur/Redact -->
+            <Button x:Name="BtnMarks"
+                    Style="{StaticResource DockOptionButton}"
+                    Click="OnMarksButtonClick"
+                    PreviewMouseRightButtonDown="OnRightButtonDownSuppress"
+                    PreviewMouseRightButtonUp="OnMarksRightClick"
+                    ToolTip="Marks, Stamps &amp; Redact · Left-click: Use · Right-click: Options (Ctrl+Shift+7)" />
+
+            <!-- 7. Text Tool & Full Style Studio -->
+            <Button x:Name="BtnText"
+                    Style="{StaticResource DockOptionButton}"
+                    Click="OnTextButtonClick"
+                    PreviewMouseRightButtonDown="OnRightButtonDownSuppress"
+                    PreviewMouseRightButtonUp="OnTextRightClick"
+                    ToolTip="Text Callout · Left-click: Use · Right-click: Style Studio (Ctrl+Shift+6)" />
+
+            <!-- 8. Presentation & Multi-Layer Panel -->
+            <Button x:Name="BtnPresentation"
+                    Style="{StaticResource DockOptionButton}"
+                    Click="OnPresentationButtonClick"
+                    PreviewMouseRightButtonDown="OnRightButtonDownSuppress"
+                    PreviewMouseRightButtonUp="OnPresentationRightClick"
+                    ToolTip="Presentation &amp; Layers · Left-click: Use · Right-click: Options" />
+
+            <Border x:Name="Sep2" Width="20" Height="1" Background="{DynamicResource FluentDivider}" Margin="0,4" />
+
+            <!-- 9. Overlapping Dual Color 1 / Color 2 Circular Swatches -->
+            <Button x:Name="BtnColor"
+                    Style="{StaticResource DockOptionButton}"
+                    Click="OnColorButtonClick"
+                    PreviewMouseRightButtonDown="OnRightButtonDownSuppress"
+                    PreviewMouseRightButtonUp="OnColorRightClick"
+                    ToolTip="Color 1 &amp; Color 2 · Left-click: Swap Colors · Right-click: Palette &amp; Eyedropper">
+                <Grid Width="24" Height="24">
+                    <Ellipse x:Name="Color2Ring"
+                             Width="14" Height="14"
+                             HorizontalAlignment="Right"
+                             VerticalAlignment="Bottom"
+                             Fill="#00D8FF"
+                             Stroke="{DynamicResource FluentSwatchGap}"
+                             StrokeThickness="1.6" />
+                    <Ellipse x:Name="Color1Ring"
+                             Width="16" Height="16"
+                             HorizontalAlignment="Left"
+                             VerticalAlignment="Top"
+                             Fill="#FF3B5C"
+                             Stroke="{DynamicResource FluentTextPrimary}"
+                             StrokeThickness="1.5" />
+                    <Line x:Name="ColorNoFillSlash"
+                          X1="12" Y1="22" X2="22" Y2="12"
+                          Stroke="{DynamicResource FluentDanger}"
+                          StrokeThickness="1.8"
+                          Visibility="Collapsed" />
+                </Grid>
+            </Button>
+
+            <Border x:Name="Sep3" Width="20" Height="1" Background="{DynamicResource FluentDivider}" Margin="0,4" />
+
+            <!-- 10. Compact Undo / Redo / Clear Cluster -->
+            <StackPanel x:Name="HistoryCluster" Orientation="Vertical" HorizontalAlignment="Center" VerticalAlignment="Center">
+                <Button x:Name="BtnUndo"
+                        Style="{StaticResource DockMiniButton}"
+                        Click="OnUndoClick"
+                        ToolTip="Undo · Left-click: Undo (Ctrl+Z)">
+                    <Path Data="M6.5,5 L3,8.5 L6.5,12 M3.5,8.5 L11,8.5 A3.5,3.5 0 1 1 11,15.5 L8,15.5"
+                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                          StrokeThickness="1.5"
+                          StrokeLineJoin="Round"
+                          StrokeStartLineCap="Round"
+                          StrokeEndLineCap="Round"
+                          Width="12.5" Height="12.5" Stretch="Uniform" />
+                </Button>
+
+                <Button x:Name="BtnRedo"
+                        Style="{StaticResource DockMiniButton}"
+                        Click="OnRedoClick"
+                        ToolTip="Redo · Left-click: Redo (Ctrl+Y)">
+                    <Path Data="M11.5,5 L15,8.5 L11.5,12 M14.5,8.5 L7,8.5 A3.5,3.5 0 1 0 7,15.5 L10,15.5"
+                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                          StrokeThickness="1.5"
+                          StrokeLineJoin="Round"
+                          StrokeStartLineCap="Round"
+                          StrokeEndLineCap="Round"
+                          Width="12.5" Height="12.5" Stretch="Uniform" />
+                </Button>
+
+                <Button x:Name="BtnClear"
+                        Style="{StaticResource DockMiniOptionButton}"
+                        Click="OnClearClick"
+                        PreviewMouseRightButtonDown="OnRightButtonDownSuppress"
+                        PreviewMouseRightButtonUp="OnClearRightClick"
+                        ToolTip="Clear · Left-click: Clear Active Layer · Right-click: Clear Options (Ctrl+Shift+C)">
+                    <Path Data="M3.5,5 L14.5,5 M6.5,5 L7,3 L11,3 L11.5,5 M5,5 L5.8,15 L12.2,15 L13,5"
+                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                          StrokeThickness="1.45"
+                          StrokeLineJoin="Round"
+                          StrokeStartLineCap="Round"
+                          StrokeEndLineCap="Round"
+                          Width="12.5" Height="12.5" Stretch="Uniform" />
+                </Button>
+            </StackPanel>
+
+            <Border x:Name="Sep4" Width="20" Height="1" Background="{DynamicResource FluentDivider}" Margin="0,4" />
+
+            <!-- 11. Settings / Overflow -->
+            <Button x:Name="BtnSettings"
+                    Style="{StaticResource DockOptionButton}"
+                    Click="OnSettingsButtonClick"
+                    PreviewMouseRightButtonDown="OnRightButtonDownSuppress"
+                    PreviewMouseRightButtonUp="OnSettingsRightClick"
+                    ToolTip="App Settings · Left-click or Right-click: Options">
+                <Grid Width="18" Height="18">
+                    <Path Data="M3,5.5 L15,5.5 M3,12.5 L15,12.5 M7,3.5 A2,2 0 1 1 6.99,3.5 Z M11,10.5 A2,2 0 1 1 10.99,10.5 Z"
+                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                          StrokeThickness="1.45"
+                          StrokeStartLineCap="Round"
+                          Width="15" Height="15" Stretch="Uniform" />
+                    <Ellipse x:Name="StealthIndicatorDot"
+                             Width="5" Height="5"
+                             Fill="{DynamicResource FluentGreen}"
+                             HorizontalAlignment="Right"
+                             VerticalAlignment="Top"
+                             Visibility="Collapsed" />
+                </Grid>
+            </Button>
+        </StackPanel>
+    </Border>
+</Window>

@@ -1,0 +1,421 @@
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Documents;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Shapes;
+using SkiaSharp;
+
+namespace KRLZPen.UI.Popovers;
+
+internal static class PopoverUi
+{
+    public static readonly FontFamily FluentFont = new("Segoe UI Variable Text, Segoe UI");
+
+    // Live theme-aware Fluent tokens (automatically adapt to Dark / Light Frosted Glass + System Accent)
+    public static Brush TextPrimary => FluentThemeManager.GetBrush("FluentTextPrimary", Brushes.White);
+    public static Brush TextSecondary => FluentThemeManager.GetBrush("FluentTextSecondary", Brushes.LightGray);
+    public static Brush TextMuted => FluentThemeManager.GetBrush("FluentTextMuted", Brushes.Gray);
+    public static Brush Accent => FluentThemeManager.GetBrush("FluentAccent", new SolidColorBrush(Color.FromRgb(0x60, 0xCD, 0xFF)));
+    public static Brush AccentSoft => FluentThemeManager.GetBrush("FluentAccentSoft", new SolidColorBrush(Color.FromArgb(50, 0x60, 0xCD, 0xFF)));
+    public static Brush AccentBorder => FluentThemeManager.GetBrush("FluentAccentBorder", new SolidColorBrush(Color.FromArgb(170, 0x60, 0xCD, 0xFF)));
+    public static Brush CardFill => FluentThemeManager.GetBrush("FluentCardFill", new SolidColorBrush(Color.FromArgb(18, 255, 255, 255)));
+    public static Brush SurfaceSubtle => FluentThemeManager.GetBrush("FluentCardFill", new SolidColorBrush(Color.FromArgb(18, 255, 255, 255)));
+    public static Brush SurfaceHover => FluentThemeManager.GetBrush("FluentControlHover", new SolidColorBrush(Color.FromArgb(20, 255, 255, 255)));
+    public static Brush SurfacePressed => FluentThemeManager.GetBrush("FluentControlPressed", new SolidColorBrush(Color.FromArgb(12, 255, 255, 255)));
+    public static Brush SurfaceActive => FluentThemeManager.GetBrush("FluentControlActive", new SolidColorBrush(Color.FromArgb(30, 255, 255, 255)));
+    public static Brush BorderSubtle => FluentThemeManager.GetBrush("FluentSubtleBorder", new SolidColorBrush(Color.FromArgb(28, 255, 255, 255)));
+    public static Brush DividerBrush => FluentThemeManager.GetBrush("FluentDivider", new SolidColorBrush(Color.FromArgb(24, 255, 255, 255)));
+    public static Brush GreenAccent => FluentThemeManager.GetBrush("FluentGreen", new SolidColorBrush(Color.FromRgb(0x4C, 0xE0, 0x9B)));
+    public static Brush Danger => FluentThemeManager.GetBrush("FluentDanger", new SolidColorBrush(Color.FromRgb(0xFF, 0x5F, 0x6D)));
+    public static Brush DangerSoft => FluentThemeManager.GetBrush("FluentDangerSoft", new SolidColorBrush(Color.FromArgb(50, 0xFF, 0x5F, 0x6D)));
+    public static Brush SwatchGap => FluentThemeManager.GetBrush("FluentSwatchGap", new SolidColorBrush(Color.FromRgb(0x1C, 0x1D, 0x21)));
+    public static Brush SwatchRing => FluentThemeManager.GetBrush("FluentSwatchRing", new SolidColorBrush(Color.FromArgb(80, 255, 255, 255)));
+
+    public static Color ToWpf(SKColor c) => Color.FromArgb(c.Alpha, c.Red, c.Green, c.Blue);
+
+    public static TextBlock MakeSectionLabel(string text, Thickness? margin = null) =>
+        new()
+        {
+            Text = text,
+            FontFamily = FluentFont,
+            FontSize = 12,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = TextPrimary,
+            Margin = margin ?? new Thickness(2, 0, 0, 6)
+        };
+
+    public static TextBlock MakeSubLabel(string text, Thickness? margin = null) =>
+        new()
+        {
+            Text = text,
+            FontFamily = FluentFont,
+            FontSize = 11,
+            FontWeight = FontWeights.Medium,
+            Foreground = TextMuted,
+            Margin = margin ?? new Thickness(2, 2, 0, 4)
+        };
+
+    public static Border MakeDivider(Thickness? margin = null) =>
+        new()
+        {
+            Height = 1,
+            Background = DividerBrush,
+            Margin = margin ?? new Thickness(0, 8, 0, 8)
+        };
+
+    public static Border MakeSectionCard(UIElement child, Thickness? margin = null, Thickness? padding = null) =>
+        new()
+        {
+            Background = CardFill,
+            BorderBrush = BorderSubtle,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(8),
+            Padding = padding ?? new Thickness(10, 8, 10, 8),
+            Margin = margin ?? new Thickness(0, 6, 0, 2),
+            Child = child
+        };
+
+    public static Button CreateCircularToolButton(
+        UIElement icon,
+        string tooltip,
+        bool isActive,
+        Action onClick,
+        double diameter = 36,
+        Brush? activeFill = null,
+        Brush? activeStroke = null)
+    {
+        var btn = new Button
+        {
+            Width = diameter,
+            Height = diameter,
+            Margin = new Thickness(3),
+            Cursor = Cursors.Hand,
+            Focusable = false,
+            ToolTip = tooltip,
+            Background = isActive ? (activeFill ?? AccentSoft) : CardFill,
+            BorderBrush = isActive ? (activeStroke ?? Accent) : BorderSubtle,
+            BorderThickness = new Thickness(1),
+            Foreground = isActive ? TextPrimary : TextSecondary,
+            Content = icon,
+            Template = BuildCircleButtonTemplate(diameter * 0.5)
+        };
+
+        btn.Click += (_, _) => onClick();
+        return btn;
+    }
+
+    /// <summary>
+    /// Circular color swatch with a clean double-ring active state (2px dark/light gap + 2px Fluent Accent outer ring)
+    /// and smooth 1.08 hover scale animation.
+    /// </summary>
+    public static Button CreateCircularSwatchButton(
+        SKColor color,
+        string tooltip,
+        bool isSelected,
+        Action onClick,
+        double diameter = 24)
+    {
+        var fill = new SolidColorBrush(Color.FromRgb(color.Red, color.Green, color.Blue));
+
+        var innerCircle = new Ellipse
+        {
+            Width = diameter - 8,
+            Height = diameter - 8,
+            Fill = fill,
+            Stroke = SwatchRing,
+            StrokeThickness = 0.75
+        };
+
+        var gapRing = new Border
+        {
+            Width = diameter - 4,
+            Height = diameter - 4,
+            CornerRadius = new CornerRadius((diameter - 4) * 0.5),
+            Background = isSelected ? SwatchGap : Brushes.Transparent,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = innerCircle
+        };
+
+        var btn = new Button
+        {
+            Width = diameter,
+            Height = diameter,
+            Margin = new Thickness(1.5),
+            Cursor = Cursors.Hand,
+            Focusable = false,
+            ToolTip = tooltip,
+            Background = Brushes.Transparent,
+            BorderBrush = isSelected ? Accent : Brushes.Transparent,
+            BorderThickness = new Thickness(isSelected ? 2.0 : 1.5),
+            Content = gapRing,
+            RenderTransformOrigin = new Point(0.5, 0.5),
+            RenderTransform = new ScaleTransform(1.0, 1.0),
+            Template = BuildSwatchTemplate(diameter * 0.5)
+        };
+
+        btn.MouseEnter += (_, _) => AnimateScale(btn, 1.08);
+        btn.MouseLeave += (_, _) => AnimateScale(btn, 1.0);
+        btn.Click += (_, _) => onClick();
+        return btn;
+    }
+
+    private static void AnimateScale(FrameworkElement el, double target)
+    {
+        if (el.RenderTransform is not ScaleTransform st)
+            return;
+
+        var dur = new Duration(TimeSpan.FromMilliseconds(110));
+        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+        st.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(target, dur) { EasingFunction = ease });
+        st.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(target, dur) { EasingFunction = ease });
+    }
+
+    public static Button CreatePillToggle(string text, bool isActive, Action onClick, string? tooltip = null, double minWidth = 0)
+    {
+        var btn = new Button
+        {
+            Content = text,
+            MinWidth = minWidth,
+            Height = 26,
+            Padding = new Thickness(9, 0, 9, 0),
+            Margin = new Thickness(2, 0, 2, 0),
+            Cursor = Cursors.Hand,
+            Focusable = false,
+            ToolTip = tooltip,
+            FontFamily = FluentFont,
+            FontSize = 11,
+            FontWeight = isActive ? FontWeights.SemiBold : FontWeights.Medium,
+            Background = isActive ? AccentSoft : CardFill,
+            BorderBrush = isActive ? AccentBorder : BorderSubtle,
+            BorderThickness = new Thickness(1),
+            Foreground = isActive ? TextPrimary : TextSecondary,
+            Template = BuildRoundedButtonTemplate(7)
+        };
+        btn.Click += (_, _) => onClick();
+        return btn;
+    }
+
+    public static Button CreateActionRowButton(string label, UIElement? leadingIcon, Action onClick, bool isActive = false, string? trailingText = null)
+    {
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        if (leadingIcon is not null)
+        {
+            var iconHolder = new Border { Width = 20, Height = 20, Margin = new Thickness(0, 0, 8, 0), Child = leadingIcon };
+            Grid.SetColumn(iconHolder, 0);
+            grid.Children.Add(iconHolder);
+        }
+
+        var tb = new TextBlock
+        {
+            Text = label,
+            FontFamily = FluentFont,
+            FontSize = 12,
+            FontWeight = isActive ? FontWeights.SemiBold : FontWeights.Normal,
+            Foreground = TextPrimary,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        Grid.SetColumn(tb, 1);
+        grid.Children.Add(tb);
+
+        if (!string.IsNullOrEmpty(trailingText))
+        {
+            var tr = new TextBlock
+            {
+                Text = trailingText,
+                FontFamily = FluentFont,
+                FontSize = 11,
+                FontWeight = FontWeights.Medium,
+                Foreground = isActive ? Accent : TextMuted,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(8, 0, 0, 0)
+            };
+            Typography.SetNumeralAlignment(tr, FontNumeralAlignment.Tabular);
+            Grid.SetColumn(tr, 2);
+            grid.Children.Add(tr);
+        }
+
+        var btn = new Button
+        {
+            Height = 31,
+            Padding = new Thickness(8, 0, 8, 0),
+            Margin = new Thickness(0, 1.5, 0, 1.5),
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Cursor = Cursors.Hand,
+            Focusable = false,
+            Background = isActive ? SurfaceActive : Brushes.Transparent,
+            BorderBrush = isActive ? AccentBorder : Brushes.Transparent,
+            BorderThickness = new Thickness(1),
+            Content = grid,
+            Template = BuildRoundedButtonTemplate(7)
+        };
+        btn.Click += (_, _) => onClick();
+        return btn;
+    }
+
+    public static StackPanel CreateLabeledSlider(
+        string title,
+        double min,
+        double max,
+        double value,
+        Func<double, string> formatValue,
+        Action<double> onValueChanged)
+    {
+        var panel = new StackPanel { Margin = new Thickness(0, 4, 0, 2) };
+
+        var header = new DockPanel { Margin = new Thickness(2, 0, 2, 2) };
+        var lbl = new TextBlock
+        {
+            Text = title,
+            FontFamily = FluentFont,
+            FontSize = 11,
+            FontWeight = FontWeights.Medium,
+            Foreground = TextSecondary
+        };
+        var valText = new TextBlock
+        {
+            Text = formatValue(value),
+            FontFamily = FluentFont,
+            FontSize = 11,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = TextPrimary,
+            HorizontalAlignment = HorizontalAlignment.Right
+        };
+        Typography.SetNumeralAlignment(valText, FontNumeralAlignment.Tabular);
+        DockPanel.SetDock(valText, Dock.Right);
+        header.Children.Add(valText);
+        header.Children.Add(lbl);
+        panel.Children.Add(header);
+
+        var slider = new Slider
+        {
+            Minimum = min,
+            Maximum = max,
+            Value = Math.Clamp(value, min, max),
+            IsMoveToPointEnabled = true,
+            Focusable = false,
+            Height = 20,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        slider.ValueChanged += (_, e) =>
+        {
+            valText.Text = formatValue(e.NewValue);
+            onValueChanged(e.NewValue);
+        };
+        panel.Children.Add(slider);
+
+        return panel;
+    }
+
+    public static ControlTemplate BuildCircleButtonTemplate(double radius)
+    {
+        var border = new FrameworkElementFactory(typeof(Border));
+        border.Name = "Bd";
+        border.SetValue(Border.CornerRadiusProperty, new CornerRadius(radius));
+        border.SetBinding(Border.BackgroundProperty, new System.Windows.Data.Binding(nameof(Button.Background))
+        {
+            RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
+        });
+        border.SetBinding(Border.BorderBrushProperty, new System.Windows.Data.Binding(nameof(Button.BorderBrush))
+        {
+            RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
+        });
+        border.SetBinding(Border.BorderThicknessProperty, new System.Windows.Data.Binding(nameof(Button.BorderThickness))
+        {
+            RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
+        });
+
+        var presenter = new FrameworkElementFactory(typeof(ContentPresenter));
+        presenter.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+        presenter.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        border.AppendChild(presenter);
+
+        var template = new ControlTemplate(typeof(Button)) { VisualTree = border };
+
+        var hoverTrigger = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+        hoverTrigger.Setters.Add(new Setter(Border.BackgroundProperty, SurfaceHover, "Bd"));
+        hoverTrigger.Setters.Add(new Setter(Border.BorderBrushProperty, AccentBorder, "Bd"));
+        template.Triggers.Add(hoverTrigger);
+
+        var pressTrigger = new Trigger { Property = Button.IsPressedProperty, Value = true };
+        pressTrigger.Setters.Add(new Setter(Border.BackgroundProperty, SurfacePressed, "Bd"));
+        template.Triggers.Add(pressTrigger);
+
+        return template;
+    }
+
+    public static ControlTemplate BuildSwatchTemplate(double radius)
+    {
+        var border = new FrameworkElementFactory(typeof(Border));
+        border.Name = "Ring";
+        border.SetValue(Border.CornerRadiusProperty, new CornerRadius(radius));
+        border.SetBinding(Border.BorderBrushProperty, new System.Windows.Data.Binding(nameof(Button.BorderBrush))
+        {
+            RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
+        });
+        border.SetBinding(Border.BorderThicknessProperty, new System.Windows.Data.Binding(nameof(Button.BorderThickness))
+        {
+            RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
+        });
+
+        var presenter = new FrameworkElementFactory(typeof(ContentPresenter));
+        presenter.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+        presenter.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        border.AppendChild(presenter);
+
+        var template = new ControlTemplate(typeof(Button)) { VisualTree = border };
+        var hoverTrigger = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+        hoverTrigger.Setters.Add(new Setter(Border.BorderBrushProperty, Accent, "Ring"));
+        template.Triggers.Add(hoverTrigger);
+
+        return template;
+    }
+
+    public static ControlTemplate BuildRoundedButtonTemplate(double radius)
+    {
+        var border = new FrameworkElementFactory(typeof(Border));
+        border.Name = "Bd";
+        border.SetValue(Border.CornerRadiusProperty, new CornerRadius(radius));
+        border.SetBinding(Border.BackgroundProperty, new System.Windows.Data.Binding(nameof(Button.Background))
+        {
+            RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
+        });
+        border.SetBinding(Border.BorderBrushProperty, new System.Windows.Data.Binding(nameof(Button.BorderBrush))
+        {
+            RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
+        });
+        border.SetBinding(Border.BorderThicknessProperty, new System.Windows.Data.Binding(nameof(Button.BorderThickness))
+        {
+            RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
+        });
+        border.SetBinding(Border.PaddingProperty, new System.Windows.Data.Binding(nameof(Button.Padding))
+        {
+            RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
+        });
+
+        var presenter = new FrameworkElementFactory(typeof(ContentPresenter));
+        presenter.SetBinding(FrameworkElement.HorizontalAlignmentProperty, new System.Windows.Data.Binding(nameof(Button.HorizontalContentAlignment))
+        {
+            RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
+        });
+        presenter.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        border.AppendChild(presenter);
+
+        var template = new ControlTemplate(typeof(Button)) { VisualTree = border };
+        var hoverTrigger = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+        hoverTrigger.Setters.Add(new Setter(Border.BackgroundProperty, SurfaceHover, "Bd"));
+        template.Triggers.Add(hoverTrigger);
+
+        var pressTrigger = new Trigger { Property = Button.IsPressedProperty, Value = true };
+        pressTrigger.Setters.Add(new Setter(Border.BackgroundProperty, SurfacePressed, "Bd"));
+        template.Triggers.Add(pressTrigger);
+
+        return template;
+    }
+}

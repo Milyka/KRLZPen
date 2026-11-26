@@ -1,0 +1,48 @@
+# .NET / WPF Build Artifacts & Release Outputs
+bin/
+obj/
+dist/
+out/
+publish/
+artifacts/
+TestResults/
+*.nupkg
+*.snupkg
+*.pdb
+*.tmp
+*_wpftmp.csproj*
+
+# Visual Studio / IDE User & Cache Files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.cache
+*.log
+crash.log
+settings.json
+
+# Signing Keys, Certificates, Obfuscation Maps & Local Secrets
+*.pfx
+*.p12
+*.snk
+*.key
+*.pem
+*.cer
+*.crt
+*.secrets
+.env
+.env.*
+appsettings.Development.json
+Mapping.txt
+
+# Archives & OS Clutter
+*.zip
+*.7z
+*.rar
+Thumbs.db
+Desktop.ini
+.DS_Store

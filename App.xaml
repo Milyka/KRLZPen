@@ -1,0 +1,896 @@
+<Application x:Class="KRLZPen.App"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ui="clr-namespace:KRLZPen.UI"
+             ShutdownMode="OnExplicitShutdown">
+    <Application.Resources>
+        <!-- ============================================================ -->
+        <!-- Windows 11 Fluent Frosted Glass (WinUI 3 Acrylic) Tokens     -->
+        <!-- Updated live by FluentThemeManager for Dark / Light / Accent -->
+        <!-- ============================================================ -->
+        <SolidColorBrush x:Key="FluentAcrylicTint" Color="#9E1C1D21" />
+        <SolidColorBrush x:Key="FluentCardFill" Color="#12FFFFFF" />
+        <SolidColorBrush x:Key="FluentCardFillStrong" Color="#1BFFFFFF" />
+        <LinearGradientBrush x:Key="FluentElevationRim" StartPoint="0.5,0" EndPoint="0.5,1">
+            <GradientStop Color="#28FFFFFF" Offset="0" />
+            <GradientStop Color="#10FFFFFF" Offset="1" />
+        </LinearGradientBrush>
+        <SolidColorBrush x:Key="FluentSubtleBorder" Color="#1CFFFFFF" />
+        <SolidColorBrush x:Key="FluentDivider" Color="#18FFFFFF" />
+        <SolidColorBrush x:Key="FluentControlHover" Color="#14FFFFFF" />
+        <SolidColorBrush x:Key="FluentControlPressed" Color="#0CFFFFFF" />
+        <SolidColorBrush x:Key="FluentControlActive" Color="#1EFFFFFF" />
+
+        <SolidColorBrush x:Key="FluentAccent" Color="#60CDFF" />
+        <SolidColorBrush x:Key="FluentAccentSoft" Color="#3260CDFF" />
+        <SolidColorBrush x:Key="FluentAccentBorder" Color="#AA60CDFF" />
+        <SolidColorBrush x:Key="FluentDanger" Color="#FF5F6D" />
+        <SolidColorBrush x:Key="FluentDangerSoft" Color="#32FF5F6D" />
+        <SolidColorBrush x:Key="FluentGreen" Color="#4CE09B" />
+
+        <SolidColorBrush x:Key="FluentTextPrimary" Color="#F3F3F3" />
+        <SolidColorBrush x:Key="FluentTextSecondary" Color="#9EFFFFFF" />
+        <SolidColorBrush x:Key="FluentTextMuted" Color="#78FFFFFF" />
+        <SolidColorBrush x:Key="FluentTextDisabled" Color="#5CFFFFFF" />
+        <SolidColorBrush x:Key="FluentOptionDot" Color="#66FFFFFF" />
+
+        <SolidColorBrush x:Key="FluentSliderTrack" Color="#26FFFFFF" />
+        <SolidColorBrush x:Key="FluentSliderThumbOuter" Color="#3A3B40" />
+        <SolidColorBrush x:Key="FluentSliderThumbBorder" Color="#38FFFFFF" />
+        <SolidColorBrush x:Key="FluentScrollbarThumb" Color="#38FFFFFF" />
+        <SolidColorBrush x:Key="FluentScrollbarThumbHover" Color="#62FFFFFF" />
+        <SolidColorBrush x:Key="FluentInputBg" Color="#12FFFFFF" />
+        <SolidColorBrush x:Key="FluentDropdownPopupBg" Color="#EE1E2026" />
+        <SolidColorBrush x:Key="FluentSwatchGap" Color="#1C1D21" />
+        <SolidColorBrush x:Key="FluentSwatchRing" Color="#50FFFFFF" />
+
+        <FontFamily x:Key="FluentFont">Segoe UI Variable Text, Segoe UI</FontFamily>
+
+        <!-- ============================================================ -->
+        <!-- WinUI 3 Fluent ToolTip                                       -->
+        <!-- ============================================================ -->
+        <Style TargetType="ToolTip">
+            <Setter Property="Background" Value="{DynamicResource FluentDropdownPopupBg}" />
+            <Setter Property="Foreground" Value="{DynamicResource FluentTextPrimary}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource FluentElevationRim}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Padding" Value="9,5" />
+            <Setter Property="FontFamily" Value="{StaticResource FluentFont}" />
+            <Setter Property="FontSize" Value="11.5" />
+            <Setter Property="Typography.NumeralAlignment" Value="Tabular" />
+            <Setter Property="HasDropShadow" Value="True" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ToolTip">
+                        <Border Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="7"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter />
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- ============================================================ -->
+        <!-- WinUI 3 Horizontal Slider (3px track + animated dot thumb)   -->
+        <!-- ============================================================ -->
+        <Style TargetType="Slider">
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Slider">
+                        <Grid VerticalAlignment="Center" MinHeight="20">
+                            <Border Height="3"
+                                    CornerRadius="1.5"
+                                    Background="{DynamicResource FluentSliderTrack}"
+                                    VerticalAlignment="Center" />
+                            <Track x:Name="PART_Track">
+                                <Track.DecreaseRepeatButton>
+                                    <RepeatButton Command="Slider.DecreaseLarge" Focusable="False">
+                                        <RepeatButton.Template>
+                                            <ControlTemplate TargetType="RepeatButton">
+                                                <Border Height="3"
+                                                        CornerRadius="1.5"
+                                                        Background="{DynamicResource FluentAccent}"
+                                                        VerticalAlignment="Center" />
+                                            </ControlTemplate>
+                                        </RepeatButton.Template>
+                                    </RepeatButton>
+                                </Track.DecreaseRepeatButton>
+                                <Track.IncreaseRepeatButton>
+                                    <RepeatButton Command="Slider.IncreaseLarge" Focusable="False">
+                                        <RepeatButton.Template>
+                                            <ControlTemplate TargetType="RepeatButton">
+                                                <Border Height="14" Background="Transparent" />
+                                            </ControlTemplate>
+                                        </RepeatButton.Template>
+                                    </RepeatButton>
+                                </Track.IncreaseRepeatButton>
+                                <Track.Thumb>
+                                    <Thumb Focusable="False">
+                                        <Thumb.Template>
+                                            <ControlTemplate TargetType="Thumb">
+                                                <Grid Width="18" Height="18" Background="Transparent">
+                                                    <Ellipse Width="16" Height="16"
+                                                             Fill="{DynamicResource FluentSliderThumbOuter}"
+                                                             Stroke="{DynamicResource FluentSliderThumbBorder}"
+                                                             StrokeThickness="1" />
+                                                    <Ellipse x:Name="InnerDot"
+                                                             Width="8" Height="8"
+                                                             Fill="{DynamicResource FluentAccent}"
+                                                             RenderTransformOrigin="0.5,0.5">
+                                                        <Ellipse.RenderTransform>
+                                                            <ScaleTransform x:Name="DotScale" ScaleX="1" ScaleY="1" />
+                                                        </Ellipse.RenderTransform>
+                                                    </Ellipse>
+                                                </Grid>
+                                                <ControlTemplate.Triggers>
+                                                    <Trigger Property="IsMouseOver" Value="True">
+                                                        <Trigger.EnterActions>
+                                                            <BeginStoryboard>
+                                                                <Storyboard>
+                                                                    <DoubleAnimation Storyboard.TargetName="DotScale" Storyboard.TargetProperty="ScaleX" To="1.25" Duration="0:0:0.12" />
+                                                                    <DoubleAnimation Storyboard.TargetName="DotScale" Storyboard.TargetProperty="ScaleY" To="1.25" Duration="0:0:0.12" />
+                                                                </Storyboard>
+                                                            </BeginStoryboard>
+                                                        </Trigger.EnterActions>
+                                                        <Trigger.ExitActions>
+                                                            <BeginStoryboard>
+                                                                <Storyboard>
+                                                                    <DoubleAnimation Storyboard.TargetName="DotScale" Storyboard.TargetProperty="ScaleX" To="1.0" Duration="0:0:0.12" />
+                                                                    <DoubleAnimation Storyboard.TargetName="DotScale" Storyboard.TargetProperty="ScaleY" To="1.0" Duration="0:0:0.12" />
+                                                                </Storyboard>
+                                                            </BeginStoryboard>
+                                                        </Trigger.ExitActions>
+                                                    </Trigger>
+                                                    <Trigger Property="IsDragging" Value="True">
+                                                        <Trigger.EnterActions>
+                                                            <BeginStoryboard>
+                                                                <Storyboard>
+                                                                    <DoubleAnimation Storyboard.TargetName="DotScale" Storyboard.TargetProperty="ScaleX" To="0.75" Duration="0:0:0.09" />
+                                                                    <DoubleAnimation Storyboard.TargetName="DotScale" Storyboard.TargetProperty="ScaleY" To="0.75" Duration="0:0:0.09" />
+                                                                </Storyboard>
+                                                            </BeginStoryboard>
+                                                        </Trigger.EnterActions>
+                                                        <Trigger.ExitActions>
+                                                            <BeginStoryboard>
+                                                                <Storyboard>
+                                                                    <DoubleAnimation Storyboard.TargetName="DotScale" Storyboard.TargetProperty="ScaleX" To="1.0" Duration="0:0:0.12" />
+                                                                    <DoubleAnimation Storyboard.TargetName="DotScale" Storyboard.TargetProperty="ScaleY" To="1.0" Duration="0:0:0.12" />
+                                                                </Storyboard>
+                                                            </BeginStoryboard>
+                                                        </Trigger.ExitActions>
+                                                    </Trigger>
+                                                </ControlTemplate.Triggers>
+                                            </ControlTemplate>
+                                        </Thumb.Template>
+                                    </Thumb>
+                                </Track.Thumb>
+                            </Track>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- ============================================================ -->
+        <!-- WinUI 3 Vertical Slider for SideSlidersWindow                -->
+        <!-- ============================================================ -->
+        <Style x:Key="VerticalSlimSlider" TargetType="Slider">
+            <Setter Property="Width" Value="24" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Slider">
+                        <Grid HorizontalAlignment="Center">
+                            <Border Width="3"
+                                    CornerRadius="1.5"
+                                    Background="{DynamicResource FluentSliderTrack}"
+                                    HorizontalAlignment="Center" />
+                            <Track x:Name="PART_Track">
+                                <Track.DecreaseRepeatButton>
+                                    <RepeatButton Command="Slider.DecreaseLarge" Focusable="False">
+                                        <RepeatButton.Template>
+                                            <ControlTemplate TargetType="RepeatButton">
+                                                <Border Width="3"
+                                                        CornerRadius="1.5"
+                                                        Background="{DynamicResource FluentAccent}"
+                                                        HorizontalAlignment="Center" />
+                                            </ControlTemplate>
+                                        </RepeatButton.Template>
+                                    </RepeatButton>
+                                </Track.DecreaseRepeatButton>
+                                <Track.IncreaseRepeatButton>
+                                    <RepeatButton Command="Slider.IncreaseLarge" Focusable="False">
+                                        <RepeatButton.Template>
+                                            <ControlTemplate TargetType="RepeatButton">
+                                                <Border Width="16" Background="Transparent" HorizontalAlignment="Center" />
+                                            </ControlTemplate>
+                                        </RepeatButton.Template>
+                                    </RepeatButton>
+                                </Track.IncreaseRepeatButton>
+                                <Track.Thumb>
+                                    <Thumb Focusable="False">
+                                        <Thumb.Template>
+                                            <ControlTemplate TargetType="Thumb">
+                                                <Grid Width="18" Height="18" Background="Transparent">
+                                                    <Ellipse Width="16" Height="16"
+                                                             Fill="{DynamicResource FluentSliderThumbOuter}"
+                                                             Stroke="{DynamicResource FluentSliderThumbBorder}"
+                                                             StrokeThickness="1" />
+                                                    <Ellipse x:Name="InnerDot"
+                                                             Width="8" Height="8"
+                                                             Fill="{DynamicResource FluentAccent}"
+                                                             RenderTransformOrigin="0.5,0.5">
+                                                        <Ellipse.RenderTransform>
+                                                            <ScaleTransform x:Name="DotScale" ScaleX="1" ScaleY="1" />
+                                                        </Ellipse.RenderTransform>
+                                                    </Ellipse>
+                                                </Grid>
+                                                <ControlTemplate.Triggers>
+                                                    <Trigger Property="IsMouseOver" Value="True">
+                                                        <Trigger.EnterActions>
+                                                            <BeginStoryboard>
+                                                                <Storyboard>
+                                                                    <DoubleAnimation Storyboard.TargetName="DotScale" Storyboard.TargetProperty="ScaleX" To="1.25" Duration="0:0:0.12" />
+                                                                    <DoubleAnimation Storyboard.TargetName="DotScale" Storyboard.TargetProperty="ScaleY" To="1.25" Duration="0:0:0.12" />
+                                                                </Storyboard>
+                                                            </BeginStoryboard>
+                                                        </Trigger.EnterActions>
+                                                        <Trigger.ExitActions>
+                                                            <BeginStoryboard>
+                                                                <Storyboard>
+                                                                    <DoubleAnimation Storyboard.TargetName="DotScale" Storyboard.TargetProperty="ScaleX" To="1.0" Duration="0:0:0.12" />
+                                                                    <DoubleAnimation Storyboard.TargetName="DotScale" Storyboard.TargetProperty="ScaleY" To="1.0" Duration="0:0:0.12" />
+                                                                </Storyboard>
+                                                            </BeginStoryboard>
+                                                        </Trigger.ExitActions>
+                                                    </Trigger>
+                                                    <Trigger Property="IsDragging" Value="True">
+                                                        <Trigger.EnterActions>
+                                                            <BeginStoryboard>
+                                                                <Storyboard>
+                                                                    <DoubleAnimation Storyboard.TargetName="DotScale" Storyboard.TargetProperty="ScaleX" To="0.75" Duration="0:0:0.09" />
+                                                                    <DoubleAnimation Storyboard.TargetName="DotScale" Storyboard.TargetProperty="ScaleY" To="0.75" Duration="0:0:0.09" />
+                                                                </Storyboard>
+                                                            </BeginStoryboard>
+                                                        </Trigger.EnterActions>
+                                                        <Trigger.ExitActions>
+                                                            <BeginStoryboard>
+                                                                <Storyboard>
+                                                                    <DoubleAnimation Storyboard.TargetName="DotScale" Storyboard.TargetProperty="ScaleX" To="1.0" Duration="0:0:0.12" />
+                                                                    <DoubleAnimation Storyboard.TargetName="DotScale" Storyboard.TargetProperty="ScaleY" To="1.0" Duration="0:0:0.12" />
+                                                                </Storyboard>
+                                                            </BeginStoryboard>
+                                                        </Trigger.ExitActions>
+                                                    </Trigger>
+                                                </ControlTemplate.Triggers>
+                                            </ControlTemplate>
+                                        </Thumb.Template>
+                                    </Thumb>
+                                </Track.Thumb>
+                            </Track>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- ============================================================ -->
+        <!-- Ultra-Slim 5px Translucent Pill ScrollBar (Zero grey chrome) -->
+        <!-- ============================================================ -->
+        <Style x:Key="FluentScrollThumb" TargetType="Thumb">
+            <Setter Property="OverridesDefaultStyle" Value="True" />
+            <Setter Property="IsTabStop" Value="False" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Thumb">
+                        <Border x:Name="ThumbPill"
+                                CornerRadius="2.5"
+                                Background="{DynamicResource FluentScrollbarThumb}"
+                                Margin="1,2" />
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="ThumbPill" Property="Background" Value="{DynamicResource FluentScrollbarThumbHover}" />
+                            </Trigger>
+                            <Trigger Property="IsDragging" Value="True">
+                                <Setter TargetName="ThumbPill" Property="Background" Value="{DynamicResource FluentAccent}" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style TargetType="ScrollBar">
+            <Setter Property="OverridesDefaultStyle" Value="True" />
+            <Setter Property="Background" Value="Transparent" />
+            <Style.Triggers>
+                <Trigger Property="Orientation" Value="Vertical">
+                    <Setter Property="Width" Value="7" />
+                    <Setter Property="MinWidth" Value="7" />
+                    <Setter Property="Template">
+                        <Setter.Value>
+                            <ControlTemplate TargetType="ScrollBar">
+                                <Grid Background="Transparent">
+                                    <Track x:Name="PART_Track" IsDirectionReversed="True">
+                                        <Track.DecreaseRepeatButton>
+                                            <RepeatButton Command="ScrollBar.PageUpCommand" Opacity="0" Focusable="False" />
+                                        </Track.DecreaseRepeatButton>
+                                        <Track.Thumb>
+                                            <Thumb Style="{StaticResource FluentScrollThumb}" />
+                                        </Track.Thumb>
+                                        <Track.IncreaseRepeatButton>
+                                            <RepeatButton Command="ScrollBar.PageDownCommand" Opacity="0" Focusable="False" />
+                                        </Track.IncreaseRepeatButton>
+                                    </Track>
+                                </Grid>
+                            </ControlTemplate>
+                        </Setter.Value>
+                    </Setter>
+                </Trigger>
+                <Trigger Property="Orientation" Value="Horizontal">
+                    <Setter Property="Height" Value="7" />
+                    <Setter Property="MinHeight" Value="7" />
+                    <Setter Property="Template">
+                        <Setter.Value>
+                            <ControlTemplate TargetType="ScrollBar">
+                                <Grid Background="Transparent">
+                                    <Track x:Name="PART_Track" IsDirectionReversed="False">
+                                        <Track.DecreaseRepeatButton>
+                                            <RepeatButton Command="ScrollBar.PageLeftCommand" Opacity="0" Focusable="False" />
+                                        </Track.DecreaseRepeatButton>
+                                        <Track.Thumb>
+                                            <Thumb Style="{StaticResource FluentScrollThumb}" />
+                                        </Track.Thumb>
+                                        <Track.IncreaseRepeatButton>
+                                            <RepeatButton Command="ScrollBar.PageRightCommand" Opacity="0" Focusable="False" />
+                                        </Track.IncreaseRepeatButton>
+                                    </Track>
+                                </Grid>
+                            </ControlTemplate>
+                        </Setter.Value>
+                    </Setter>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+
+        <!-- ============================================================ -->
+        <!-- Fluent TextBox (Respects transparent inline canvas editor)   -->
+        <!-- ============================================================ -->
+        <Style TargetType="TextBox">
+            <Setter Property="FontFamily" Value="{StaticResource FluentFont}" />
+            <Setter Property="Foreground" Value="{DynamicResource FluentTextPrimary}" />
+            <Setter Property="CaretBrush" Value="{DynamicResource FluentAccent}" />
+            <Setter Property="SelectionBrush" Value="{DynamicResource FluentAccent}" />
+            <Setter Property="SelectionOpacity" Value="0.35" />
+            <Setter Property="Background" Value="{DynamicResource FluentInputBg}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource FluentSubtleBorder}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Padding" Value="8,4" />
+            <Setter Property="VerticalContentAlignment" Value="Center" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="TextBox">
+                        <Grid>
+                            <Border x:Name="Bd"
+                                    Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="{TemplateBinding BorderThickness}"
+                                    CornerRadius="6"
+                                    SnapsToDevicePixels="True">
+                                <ScrollViewer x:Name="PART_ContentHost"
+                                              Focusable="False"
+                                              HorizontalScrollBarVisibility="Hidden"
+                                              VerticalScrollBarVisibility="Hidden" />
+                            </Border>
+                            <Border x:Name="FocusBar"
+                                    Height="2"
+                                    CornerRadius="0,0,6,6"
+                                    VerticalAlignment="Bottom"
+                                    Background="{DynamicResource FluentAccent}"
+                                    Opacity="0"
+                                    IsHitTestVisible="False" />
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource FluentTextMuted}" />
+                            </Trigger>
+                            <MultiTrigger>
+                                <MultiTrigger.Conditions>
+                                    <Condition Property="IsKeyboardFocused" Value="True" />
+                                    <Condition Property="BorderThickness" Value="1,1,1,1" />
+                                </MultiTrigger.Conditions>
+                                <Setter TargetName="FocusBar" Property="Opacity" Value="1" />
+                            </MultiTrigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- ============================================================ -->
+        <!-- Fluent ComboBox & ComboBoxItem (Zero grey Win98 dropdowns)   -->
+        <!-- ============================================================ -->
+        <Style TargetType="ComboBoxItem">
+            <Setter Property="FontFamily" Value="{StaticResource FluentFont}" />
+            <Setter Property="FontSize" Value="11.5" />
+            <Setter Property="Foreground" Value="{DynamicResource FluentTextPrimary}" />
+            <Setter Property="Padding" Value="8,5" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBoxItem">
+                        <Border x:Name="ItemBd"
+                                Background="Transparent"
+                                CornerRadius="5"
+                                Margin="3,1"
+                                Padding="{TemplateBinding Padding}">
+                            <Grid>
+                                <Border x:Name="SelBar"
+                                        Width="3" Height="12"
+                                        CornerRadius="1.5"
+                                        HorizontalAlignment="Left"
+                                        Margin="-5,0,0,0"
+                                        Background="{DynamicResource FluentAccent}"
+                                        Visibility="Collapsed" />
+                                <ContentPresenter VerticalAlignment="Center" />
+                            </Grid>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsHighlighted" Value="True">
+                                <Setter TargetName="ItemBd" Property="Background" Value="{DynamicResource FluentControlHover}" />
+                            </Trigger>
+                            <Trigger Property="IsSelected" Value="True">
+                                <Setter TargetName="ItemBd" Property="Background" Value="{DynamicResource FluentControlActive}" />
+                                <Setter TargetName="SelBar" Property="Visibility" Value="Visible" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style TargetType="ComboBox">
+            <Setter Property="FontFamily" Value="{StaticResource FluentFont}" />
+            <Setter Property="FontSize" Value="11.5" />
+            <Setter Property="Foreground" Value="{DynamicResource FluentTextPrimary}" />
+            <Setter Property="Background" Value="{DynamicResource FluentInputBg}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource FluentSubtleBorder}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Padding" Value="8,0,6,0" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="SnapsToDevicePixels" Value="True" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBox">
+                        <Grid>
+                            <ToggleButton x:Name="ToggleBtn"
+                                          Focusable="False"
+                                          IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"
+                                          ClickMode="Press">
+                                <ToggleButton.Template>
+                                    <ControlTemplate TargetType="ToggleButton">
+                                        <Border x:Name="ComboBd"
+                                                Background="{Binding Background, RelativeSource={RelativeSource AncestorType=ComboBox}}"
+                                                BorderBrush="{Binding BorderBrush, RelativeSource={RelativeSource AncestorType=ComboBox}}"
+                                                BorderThickness="{Binding BorderThickness, RelativeSource={RelativeSource AncestorType=ComboBox}}"
+                                                CornerRadius="6">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="20" />
+                                                </Grid.ColumnDefinitions>
+                                                <Path Grid.Column="1"
+                                                      Data="M1,1 L4.5,4.5 L8,1"
+                                                      Stroke="{DynamicResource FluentTextSecondary}"
+                                                      StrokeThickness="1.35"
+                                                      StrokeStartLineCap="Round"
+                                                      StrokeEndLineCap="Round"
+                                                      StrokeLineJoin="Round"
+                                                      HorizontalAlignment="Center"
+                                                      VerticalAlignment="Center" />
+                                            </Grid>
+                                        </Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsMouseOver" Value="True">
+                                                <Setter TargetName="ComboBd" Property="Background" Value="{DynamicResource FluentControlHover}" />
+                                            </Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </ToggleButton.Template>
+                            </ToggleButton>
+
+                            <ContentPresenter x:Name="ContentSite"
+                                              IsHitTestVisible="False"
+                                              Content="{TemplateBinding SelectionBoxItem}"
+                                              ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                                              Margin="8,0,22,0"
+                                              VerticalAlignment="Center"
+                                              HorizontalAlignment="Left" />
+
+                            <Popup x:Name="Popup"
+                                   Placement="Bottom"
+                                   HorizontalOffset="0"
+                                   VerticalOffset="4"
+                                   IsOpen="{TemplateBinding IsDropDownOpen}"
+                                   AllowsTransparency="True"
+                                   Focusable="False"
+                                   PopupAnimation="Fade">
+                                <Border MinWidth="{TemplateBinding ActualWidth}"
+                                        MaxHeight="210"
+                                        Background="{DynamicResource FluentDropdownPopupBg}"
+                                        BorderBrush="{DynamicResource FluentElevationRim}"
+                                        BorderThickness="1"
+                                        CornerRadius="8"
+                                        Padding="2,4">
+                                    <ScrollViewer VerticalScrollBarVisibility="Auto">
+                                        <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Contained" />
+                                    </ScrollViewer>
+                                </Border>
+                            </Popup>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- ============================================================ -->
+        <!-- Fluent CheckBox, ToggleButton & TabControl                   -->
+        <!-- ============================================================ -->
+        <Style TargetType="CheckBox">
+            <Setter Property="FontFamily" Value="{StaticResource FluentFont}" />
+            <Setter Property="Foreground" Value="{DynamicResource FluentTextPrimary}" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="CheckBox">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Border x:Name="Box"
+                                    Width="16" Height="16"
+                                    CornerRadius="4"
+                                    Background="{DynamicResource FluentInputBg}"
+                                    BorderBrush="{DynamicResource FluentSubtleBorder}"
+                                    BorderThickness="1"
+                                    Margin="0,0,7,0">
+                                <Path x:Name="CheckMark"
+                                      Data="M3,8 L6.5,11.5 L12.5,4.5"
+                                      Stroke="#0A141C"
+                                      StrokeThickness="1.8"
+                                      StrokeStartLineCap="Round"
+                                      StrokeEndLineCap="Round"
+                                      StrokeLineJoin="Round"
+                                      Visibility="Collapsed" />
+                            </Border>
+                            <ContentPresenter VerticalAlignment="Center" />
+                        </StackPanel>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Box" Property="Background" Value="{DynamicResource FluentAccent}" />
+                                <Setter TargetName="Box" Property="BorderBrush" Value="{DynamicResource FluentAccent}" />
+                                <Setter TargetName="CheckMark" Property="Visibility" Value="Visible" />
+                            </Trigger>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Box" Property="BorderBrush" Value="{DynamicResource FluentAccent}" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style TargetType="ToggleButton">
+            <Setter Property="FontFamily" Value="{StaticResource FluentFont}" />
+            <Setter Property="Foreground" Value="{DynamicResource FluentTextSecondary}" />
+            <Setter Property="Background" Value="{DynamicResource FluentCardFill}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource FluentSubtleBorder}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Padding" Value="9,4" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Focusable" Value="False" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ToggleButton">
+                        <Border x:Name="ToggleBd"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="6"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="ToggleBd" Property="Background" Value="{DynamicResource FluentControlHover}" />
+                                <Setter Property="Foreground" Value="{DynamicResource FluentTextPrimary}" />
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="ToggleBd" Property="Background" Value="{DynamicResource FluentAccentSoft}" />
+                                <Setter TargetName="ToggleBd" Property="BorderBrush" Value="{DynamicResource FluentAccent}" />
+                                <Setter Property="Foreground" Value="{DynamicResource FluentTextPrimary}" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style TargetType="TabItem">
+            <Setter Property="FontFamily" Value="{StaticResource FluentFont}" />
+            <Setter Property="FontSize" Value="11" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Foreground" Value="{DynamicResource FluentTextSecondary}" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="TabItem">
+                        <Border x:Name="TabBd"
+                                Background="Transparent"
+                                CornerRadius="6"
+                                Padding="9,4"
+                                Margin="2,0">
+                            <Grid>
+                                <ContentPresenter ContentSource="Header" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                <Border x:Name="TabBar"
+                                        Height="2.5"
+                                        CornerRadius="1.25"
+                                        VerticalAlignment="Bottom"
+                                        Margin="4,0,4,-4"
+                                        Background="{DynamicResource FluentAccent}"
+                                        Visibility="Collapsed" />
+                            </Grid>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="TabBd" Property="Background" Value="{DynamicResource FluentControlHover}" />
+                                <Setter Property="Foreground" Value="{DynamicResource FluentTextPrimary}" />
+                            </Trigger>
+                            <Trigger Property="IsSelected" Value="True">
+                                <Setter TargetName="TabBd" Property="Background" Value="{DynamicResource FluentControlActive}" />
+                                <Setter TargetName="TabBar" Property="Visibility" Value="Visible" />
+                                <Setter Property="Foreground" Value="{DynamicResource FluentTextPrimary}" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style TargetType="TabControl">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="TabControl">
+                        <DockPanel>
+                            <TabPanel DockPanel.Dock="Top" IsItemsHost="True" Margin="0,0,0,6" />
+                            <ContentPresenter ContentSource="SelectedContent" />
+                        </DockPanel>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- ============================================================ -->
+        <!-- WinUI 3 Floating Dock Buttons (36x36 rounded 8px + 3px pill) -->
+        <!-- ============================================================ -->
+        <Style x:Key="DockIconButton" TargetType="Button">
+            <Setter Property="Width" Value="36" />
+            <Setter Property="Height" Value="36" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Foreground" Value="{DynamicResource FluentTextSecondary}" />
+            <Setter Property="BorderBrush" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Focusable" Value="False" />
+            <Setter Property="Margin" Value="1" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Grid>
+                            <!-- Active / custom base fill -->
+                            <Border x:Name="ActiveBg"
+                                    Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="{TemplateBinding BorderThickness}"
+                                    CornerRadius="8" />
+                            <!-- Smooth 120ms hover veil -->
+                            <Border x:Name="HoverVeil"
+                                    Background="{DynamicResource FluentControlHover}"
+                                    CornerRadius="8"
+                                    Opacity="0"
+                                    IsHitTestVisible="False" />
+                            <!-- Pressed veil -->
+                            <Border x:Name="PressedVeil"
+                                    Background="{DynamicResource FluentControlPressed}"
+                                    CornerRadius="8"
+                                    Opacity="0"
+                                    IsHitTestVisible="False" />
+                            <!-- WinUI 3 Left-Edge Active Accent Pill (Vertical Dock) -->
+                            <Border x:Name="PillLeft"
+                                    Width="3" Height="16"
+                                    CornerRadius="1.5"
+                                    HorizontalAlignment="Left"
+                                    VerticalAlignment="Center"
+                                    Margin="1,0,0,0"
+                                    Background="{DynamicResource FluentAccent}"
+                                    Opacity="0"
+                                    IsHitTestVisible="False" />
+                            <!-- WinUI 3 Bottom-Edge Active Accent Pill (Horizontal Dock) -->
+                            <Border x:Name="PillBottom"
+                                    Width="16" Height="3"
+                                    CornerRadius="1.5"
+                                    HorizontalAlignment="Center"
+                                    VerticalAlignment="Bottom"
+                                    Margin="0,0,0,1"
+                                    Background="{DynamicResource FluentAccent}"
+                                    Opacity="0"
+                                    IsHitTestVisible="False" />
+                            <ContentPresenter HorizontalAlignment="Center"
+                                              VerticalAlignment="Center" />
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter Property="Foreground" Value="{DynamicResource FluentTextPrimary}" />
+                                <Trigger.EnterActions>
+                                    <BeginStoryboard>
+                                        <Storyboard>
+                                            <DoubleAnimation Storyboard.TargetName="HoverVeil" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.12" />
+                                        </Storyboard>
+                                    </BeginStoryboard>
+                                </Trigger.EnterActions>
+                                <Trigger.ExitActions>
+                                    <BeginStoryboard>
+                                        <Storyboard>
+                                            <DoubleAnimation Storyboard.TargetName="HoverVeil" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.12" />
+                                        </Storyboard>
+                                    </BeginStoryboard>
+                                </Trigger.ExitActions>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="PressedVeil" Property="Opacity" Value="1" />
+                            </Trigger>
+                            <Trigger Property="ui:FluentDockProps.IsDangerActive" Value="True">
+                                <Setter TargetName="PillLeft" Property="Background" Value="{DynamicResource FluentDanger}" />
+                                <Setter TargetName="PillBottom" Property="Background" Value="{DynamicResource FluentDanger}" />
+                            </Trigger>
+                            <MultiTrigger>
+                                <MultiTrigger.Conditions>
+                                    <Condition Property="ui:FluentDockProps.IsActiveTool" Value="True" />
+                                    <Condition Property="ui:FluentDockProps.IsVerticalDock" Value="True" />
+                                </MultiTrigger.Conditions>
+                                <Setter TargetName="PillLeft" Property="Opacity" Value="1" />
+                            </MultiTrigger>
+                            <MultiTrigger>
+                                <MultiTrigger.Conditions>
+                                    <Condition Property="ui:FluentDockProps.IsActiveTool" Value="True" />
+                                    <Condition Property="ui:FluentDockProps.IsVerticalDock" Value="False" />
+                                </MultiTrigger.Conditions>
+                                <Setter TargetName="PillBottom" Property="Opacity" Value="1" />
+                            </MultiTrigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.34" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Primary Dock Button with Right-Click Options Affordance (3px chevron/dot) -->
+        <Style x:Key="DockOptionButton" TargetType="Button" BasedOn="{StaticResource DockIconButton}">
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Grid>
+                            <Border x:Name="ActiveBg"
+                                    Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="{TemplateBinding BorderThickness}"
+                                    CornerRadius="8" />
+                            <Border x:Name="HoverVeil"
+                                    Background="{DynamicResource FluentControlHover}"
+                                    CornerRadius="8"
+                                    Opacity="0"
+                                    IsHitTestVisible="False" />
+                            <Border x:Name="PressedVeil"
+                                    Background="{DynamicResource FluentControlPressed}"
+                                    CornerRadius="8"
+                                    Opacity="0"
+                                    IsHitTestVisible="False" />
+                            <Border x:Name="PillLeft"
+                                    Width="3" Height="16"
+                                    CornerRadius="1.5"
+                                    HorizontalAlignment="Left"
+                                    VerticalAlignment="Center"
+                                    Margin="1,0,0,0"
+                                    Background="{DynamicResource FluentAccent}"
+                                    Opacity="0"
+                                    IsHitTestVisible="False" />
+                            <Border x:Name="PillBottom"
+                                    Width="16" Height="3"
+                                    CornerRadius="1.5"
+                                    HorizontalAlignment="Center"
+                                    VerticalAlignment="Bottom"
+                                    Margin="0,0,0,1"
+                                    Background="{DynamicResource FluentAccent}"
+                                    Opacity="0"
+                                    IsHitTestVisible="False" />
+                            <ContentPresenter HorizontalAlignment="Center"
+                                              VerticalAlignment="Center" />
+                            <!-- Subtle 3px bottom-right Fluent options dot -->
+                            <Ellipse x:Name="OptDot"
+                                     Width="3" Height="3"
+                                     Fill="{DynamicResource FluentOptionDot}"
+                                     HorizontalAlignment="Right"
+                                     VerticalAlignment="Bottom"
+                                     Margin="0,0,3.5,3.5"
+                                     IsHitTestVisible="False" />
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter Property="Foreground" Value="{DynamicResource FluentTextPrimary}" />
+                                <Setter TargetName="OptDot" Property="Fill" Value="{DynamicResource FluentTextPrimary}" />
+                                <Trigger.EnterActions>
+                                    <BeginStoryboard>
+                                        <Storyboard>
+                                            <DoubleAnimation Storyboard.TargetName="HoverVeil" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.12" />
+                                        </Storyboard>
+                                    </BeginStoryboard>
+                                </Trigger.EnterActions>
+                                <Trigger.ExitActions>
+                                    <BeginStoryboard>
+                                        <Storyboard>
+                                            <DoubleAnimation Storyboard.TargetName="HoverVeil" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.12" />
+                                        </Storyboard>
+                                    </BeginStoryboard>
+                                </Trigger.ExitActions>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="PressedVeil" Property="Opacity" Value="1" />
+                            </Trigger>
+                            <Trigger Property="ui:FluentDockProps.IsDangerActive" Value="True">
+                                <Setter TargetName="PillLeft" Property="Background" Value="{DynamicResource FluentDanger}" />
+                                <Setter TargetName="PillBottom" Property="Background" Value="{DynamicResource FluentDanger}" />
+                            </Trigger>
+                            <MultiTrigger>
+                                <MultiTrigger.Conditions>
+                                    <Condition Property="ui:FluentDockProps.IsActiveTool" Value="True" />
+                                    <Condition Property="ui:FluentDockProps.IsVerticalDock" Value="True" />
+                                </MultiTrigger.Conditions>
+                                <Setter TargetName="PillLeft" Property="Opacity" Value="1" />
+                            </MultiTrigger>
+                            <MultiTrigger>
+                                <MultiTrigger.Conditions>
+                                    <Condition Property="ui:FluentDockProps.IsActiveTool" Value="True" />
+                                    <Condition Property="ui:FluentDockProps.IsVerticalDock" Value="False" />
+                                </MultiTrigger.Conditions>
+                                <Setter TargetName="PillBottom" Property="Opacity" Value="1" />
+                            </MultiTrigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.34" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Compact History Icon Button (28x28 rounded 7px) -->
+        <Style x:Key="DockMiniButton" TargetType="Button" BasedOn="{StaticResource DockIconButton}">
+            <Setter Property="Width" Value="28" />
+            <Setter Property="Height" Value="28" />
+            <Setter Property="Margin" Value="1" />
+        </Style>
+
+        <!-- Compact History Option Button (28x28 rounded 7px with options dot) -->
+        <Style x:Key="DockMiniOptionButton" TargetType="Button" BasedOn="{StaticResource DockOptionButton}">
+            <Setter Property="Width" Value="28" />
+            <Setter Property="Height" Value="28" />
+            <Setter Property="Margin" Value="1" />
+        </Style>
+    </Application.Resources>
+</Application>

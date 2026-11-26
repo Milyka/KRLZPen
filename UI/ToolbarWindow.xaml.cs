@@ -1,0 +1,849 @@
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using KRLZPen.Core.Interop;
+using KRLZPen.Core.Layers;
+using KRLZPen.Core.Localization;
+using KRLZPen.Core.Models;
+using KRLZPen.UI.Popovers;
+
+namespace KRLZPen.UI;
+
+public partial class ToolbarWindow : Window
+{
+    private readonly AppState _state;
+    private readonly LayerManager _layerManager;
+    private readonly OverlayWindow _overlayWindow;
+    private readonly PopoverWindow _popover;
+    private readonly SideSlidersWindow _sideSliders;
+    private readonly double? _initialLeft;
+    private readonly double? _initialTop;
+    private readonly Action? _onSaveSettings;
+
+    private IntPtr _hwnd;
+    private bool _isDragging;
+    private Point _dragStartScreenDip;
+    private Point _windowStartPos;
+
+    public IntPtr Handle => _hwnd;
+    public PopoverWindow Popover => _popover;
+
+    public ToolbarWindow(
+        AppState state,
+        LayerManager layerManager,
+        OverlayWindow overlayWindow,
+        PopoverWindow popover,
+        SideSlidersWindow sideSliders,
+        double? initialLeft = null,
+        double? initialTop = null,
+        Action? onSaveSettings = null)
+    {
+        _state = state;
+        _layerManager = layerManager;
+        _overlayWindow = overlayWindow;
+        _popover = popover;
+        _sideSliders = sideSliders;
+        _initialLeft = initialLeft;
+        _initialTop = initialTop;
+        _onSaveSettings = onSaveSettings;
+        InitializeComponent();
+
+        SourceInitialized += OnSourceInitialized;
+        Loaded += OnLoaded;
+        Closed += OnWindowClosed;
+        _state.PropertyChanged += OnStatePropertyChanged;
+        L.LanguageChanged += OnLanguageChanged;
+
+        ApplyOrientation(_state.IsToolbarVertical);
+        RefreshVisualStates();
+    }
+
+    private void OnLoaded(object sender, RoutedEventArgs e)
+    {
+        var workArea = NativeMethods.GetMonitorWorkAreaDip(this);
+        if (_initialLeft.HasValue && _initialTop.HasValue &&
+            double.IsFinite(_initialLeft.Value) && double.IsFinite(_initialTop.Value))
+        {
+            Left = _initialLeft.Value;
+            Top = _initialTop.Value;
+        }
+        else if (_state.IsToolbarVertical)
+        {
+            Left = workArea.Left + 14;
+            Top = workArea.Top + Math.Max(14, (workArea.Height - ActualHeight) * 0.42);
+        }
+        else
+        {
+            Left = workArea.Left + Math.Max(12, (workArea.Width - ActualWidth) * 0.5);
+            Top = workArea.Top + 14;
+        }
+        ClampToMonitorWorkArea();
+        _sideSliders.PositionBesideDock(this);
+        _sideSliders.UpdateVisibilityForMode(IsVisible);
+    }
+
+    private void OnLanguageChanged()
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(OnLanguageChanged);
+            return;
+        }
+        RefreshVisualStates();
+    }
+
+    private void OnSourceInitialized(object? sender, EventArgs e)
+    {
+        _hwnd = new WindowInteropHelper(this).Handle;
+        var source = HwndSource.FromHwnd(_hwnd);
+        source?.AddHook(WndProc);
+
+        NativeMethods.ApplyToolWindowStyle(_hwnd, noActivate: true, clickThrough: false);
+        bool acrylic = FluentBackdropHelper.Apply(this, !_state.IsLightTheme);
+        FluentThemeManager.ApplyTheme(_state, acrylic);
+        ApplyObsStealth();
+    }
+
+    public void RefreshThemeBackdrop()
+    {
+        bool isDark = !_state.IsLightTheme;
+        bool acrylic = _hwnd != IntPtr.Zero
+            ? FluentBackdropHelper.RefreshTheme(this, isDark)
+            : FluentBackdropHelper.IsAcrylicAvailable();
+
+        FluentThemeManager.ApplyTheme(_state, acrylic);
+        _popover.RefreshThemeBackdrop();
+        _sideSliders.RefreshThemeBackdrop();
+        RefreshVisualStates();
+        _overlayWindow.RequestRedraw();
+    }
+
+    private void OnWindowClosed(object? sender, EventArgs e)
+    {
+        _state.PropertyChanged -= OnStatePropertyChanged;
+        L.LanguageChanged -= OnLanguageChanged;
+        _popover.HidePopover(immediate: true);
+    }
+
+    private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg == NativeMethods.WM_GETMINMAXINFO && lParam != IntPtr.Zero)
+        {
+            var mmi = Marshal.PtrToStructure<NativeMethods.MINMAXINFO>(lParam);
+            mmi.ptMinTrackSize.X = 36;
+            mmi.ptMinTrackSize.Y = 36;
+            Marshal.StructureToPtr(mmi, lParam, true);
+            handled = true;
+            return IntPtr.Zero;
+        }
+
+        if (msg == NativeMethods.WM_MOUSEACTIVATE)
+        {
+            handled = true;
+            return new IntPtr(NativeMethods.MA_NOACTIVATE);
+        }
+
+        if (msg == NativeMethods.WM_DISPLAYCHANGE || msg == NativeMethods.WM_DPICHANGED)
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                ClampToMonitorWorkArea();
+                _sideSliders.ClampToMonitorWorkArea();
+            });
+        }
+        return IntPtr.Zero;
+    }
+
+    public void ClampToMonitorWorkArea()
+    {
+        if (!IsLoaded)
+            return;
+
+        UpdateLayout();
+        var workArea = NativeMethods.GetMonitorWorkAreaDip(this);
+        double w = ActualWidth > 1 ? ActualWidth : 48;
+        double h = ActualHeight > 1 ? ActualHeight : 510;
+
+        double minLeft = workArea.Left + 4;
+        double maxLeft = Math.Max(minLeft, workArea.Right - w - 4);
+        double minTop = workArea.Top + 4;
+        double maxTop = Math.Max(minTop, workArea.Bottom - h - 4);
+
+        Left = Math.Clamp(Left, minLeft, maxLeft);
+        Top = Math.Clamp(Top, minTop, maxTop);
+    }
+
+    public void ClosePopover(bool immediate = false) => _popover.HidePopover(immediate);
+
+    public void ShowTextStylePopoverIfNeeded()
+    {
+        if (!IsVisible)
+            return;
+        OpenPopover("text", BtnText);
+    }
+
+    public void SyncSideSlidersVisibility()
+    {
+        _sideSliders.UpdateVisibilityForMode(IsVisible);
+    }
+
+    private void OnStatePropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(() => HandleStateChanged(e.PropertyName));
+            return;
+        }
+        HandleStateChanged(e.PropertyName);
+    }
+
+    private void HandleStateChanged(string? propName)
+    {
+        RefreshVisualStates();
+
+        if (propName == nameof(AppState.IsDrawMode))
+            _sideSliders.UpdateVisibilityForMode(IsVisible);
+
+        if (propName == nameof(AppState.IsSelectedItemText))
+        {
+            if (!_state.IsSelectedItemText && _popover.ActivePopoverKey == "text" && _state.ActiveTool != ToolType.Text)
+                _popover.HidePopover();
+        }
+    }
+
+    public void RefreshVisualStates()
+    {
+        bool capturing = _state.IsDrawMode;
+        var primaryText = FluentThemeManager.GetBrush("FluentTextPrimary", Brushes.White);
+        var mutedText = FluentThemeManager.GetBrush("FluentTextMuted", Brushes.Gray);
+        var dangerBrush = FluentThemeManager.GetBrush("FluentDanger", Brushes.Crimson);
+        var dangerSoft = FluentThemeManager.GetBrush("FluentDangerSoft", Brushes.Transparent);
+        var subtleBorder = FluentThemeManager.GetBrush("FluentSubtleBorder", Brushes.Gray);
+        var swatchGap = FluentThemeManager.GetBrush("FluentSwatchGap", Brushes.Black);
+
+        if (capturing)
+        {
+            ModePill.Background = dangerSoft;
+            ModePill.BorderBrush = dangerBrush;
+            ModeDot.Fill = dangerBrush;
+            ModeDot.Stroke = null;
+            ModeDot.StrokeThickness = 0;
+            ModeHalo.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            ModePill.Background = Brushes.Transparent;
+            ModePill.BorderBrush = subtleBorder;
+            ModeDot.Fill = Brushes.Transparent;
+            ModeDot.Stroke = mutedText;
+            ModeDot.StrokeThickness = 1.4;
+            ModeHalo.Visibility = Visibility.Collapsed;
+        }
+
+        DragGrip.ToolTip = L.T("dock.drag_tip");
+        BtnMode.ToolTip = capturing ? L.T("dock.mode.draw_tip") : L.T("dock.mode.pass_tip");
+        BtnSelect.ToolTip = L.T("dock.select_tip");
+
+        bool selectActive = capturing && _state.ActiveTool == ToolType.Select;
+        bool pencilActive = capturing && _state.ActiveTool == ToolType.Brush && _state.ActiveBrush.IsPencil();
+        bool paintBrushActive = capturing && _state.ActiveTool == ToolType.Brush && !_state.ActiveBrush.IsPencil();
+        bool eraserActive = capturing && _state.ActiveTool.IsEraserTool();
+        bool shapeActive = capturing && _state.ActiveTool.IsShapeTool();
+        bool markActive = capturing && _state.ActiveTool.IsMarkTool();
+        bool textActive = capturing && _state.ActiveTool == ToolType.Text;
+        bool presActive = (capturing && _state.ActiveTool.IsPresentationTool()) ||
+                          _state.IsSpotlightActive || _state.IsZoomActive ||
+                          _state.BackdropMode != CanvasBackdropMode.Transparent;
+
+        SetDockButtonState(BtnSelect, selectActive);
+        SetDockButtonState(BtnPencil, pencilActive || _popover.ActivePopoverKey == "pencil");
+        SetDockButtonState(BtnPaintBrush, paintBrushActive || _popover.ActivePopoverKey == "paintbrush");
+        SetDockButtonState(BtnEraser, eraserActive || _popover.ActivePopoverKey == "eraser", isDanger: true);
+        SetDockButtonState(BtnForms, shapeActive || _popover.ActivePopoverKey == "forms");
+        SetDockButtonState(BtnMarks, markActive || _popover.ActivePopoverKey == "marks");
+        SetDockButtonState(BtnText, textActive || _popover.ActivePopoverKey == "text");
+        SetDockButtonState(BtnPresentation, presActive || _popover.ActivePopoverKey == "pres");
+        SetDockButtonState(BtnColor, _popover.ActivePopoverKey == "color");
+        SetDockButtonState(BtnClear, _popover.ActivePopoverKey == "clear", isDanger: true);
+        SetDockButtonState(BtnSettings, _popover.ActivePopoverKey == "settings");
+
+        BtnPencil.ToolTip = L.F("dock.pencil_tip", L.BrushName(_state.LastPencilKind));
+        BtnPaintBrush.ToolTip = L.F("dock.paintbrush_tip", L.BrushName(_state.LastPaintBrushKind));
+        string eraserName = _state.LastEraserTool == ToolType.AreaEraser ? L.T("eraser.area_short") : L.T("eraser.object_short");
+        BtnEraser.ToolTip = L.F("dock.eraser_tip", eraserName);
+        BtnForms.ToolTip = L.T("dock.forms_tip");
+        BtnMarks.ToolTip = L.T("dock.marks_tip");
+        BtnText.ToolTip = L.T("dock.text_tip");
+        BtnPresentation.ToolTip = L.T("dock.pres_tip");
+        BtnColor.ToolTip = L.T("dock.color_tip");
+        BtnUndo.ToolTip = L.T("dock.undo_tip");
+        BtnRedo.ToolTip = L.T("dock.redo_tip");
+        BtnClear.ToolTip = L.T("dock.clear_tip");
+        BtnSettings.ToolTip = L.T("dock.settings_tip");
+
+        BtnSelect.Content = IconFactory.CreateToolIcon(ToolType.Select, BtnSelect.Foreground, 15.5);
+        BtnPencil.Content = IconFactory.CreatePencilIcon(BtnPencil.Foreground, 15.5);
+        BtnPaintBrush.Content = IconFactory.CreatePaintBrushIcon(BtnPaintBrush.Foreground, 15.5);
+        BtnEraser.Content = IconFactory.CreateToolIcon(_state.LastEraserTool, BtnEraser.Foreground, 15.5);
+        BtnForms.Content = IconFactory.CreateToolIcon(_state.LastShapeTool, BtnForms.Foreground, 15.5);
+
+        if (_state.LastMarkTool == ToolType.BlurRedact)
+        {
+            BtnMarks.Content = IconFactory.CreateToolIcon(ToolType.BlurRedact, BtnMarks.Foreground, 15.5);
+        }
+        else if (_state.LastMarkTool == ToolType.Stamp)
+        {
+            string badgeLabel = _state.StampMode == StampCategoryMode.Counter
+                ? MarkStampItem.FormatCounterValue(_state.NextStepNumber, _state.CounterFormat)
+                : _state.ActiveStampText;
+            if (badgeLabel.Length > 2)
+                badgeLabel = badgeLabel[..2];
+            BtnMarks.Content = IconFactory.MakeStepBadgeIcon(badgeLabel, BtnMarks.Foreground, 15.5);
+        }
+        else
+        {
+            BtnMarks.Content = IconFactory.CreateVectorMarkIcon(_state.ActiveVectorMark, BtnMarks.Foreground, 15.5);
+        }
+
+        BtnText.Content = IconFactory.CreateToolIcon(ToolType.Text, BtnText.Foreground, 15.5);
+
+        UIElement presIcon = _state.IsZoomActive
+            ? IconFactory.CreateZoomIcon(BtnPresentation.Foreground, 15.5)
+            : _state.IsSpotlightActive
+                ? IconFactory.CreateSpotlightIcon(BtnPresentation.Foreground, 15.5)
+                : IconFactory.CreateToolIcon(_state.LastPresentationTool, BtnPresentation.Foreground, 15.5);
+        BtnPresentation.Content = presIcon;
+
+        // Dual Overlapping Color 1 (Stroke) & Color 2 (Fill) circular swatches
+        var c1 = _state.PrimaryColor;
+        var c2 = _state.SecondaryColor;
+        Color1Ring.Fill = new SolidColorBrush(Color.FromRgb(c1.Red, c1.Green, c1.Blue));
+        Color2Ring.Fill = new SolidColorBrush(Color.FromRgb(c2.Red, c2.Green, c2.Blue));
+        Color2Ring.Opacity = _state.IsNoFill ? 0.28 : 1.0;
+        ColorNoFillSlash.Visibility = _state.IsNoFill ? Visibility.Visible : Visibility.Collapsed;
+
+        bool primaryActive = _state.ActiveColorSlot == ColorSlot.Primary;
+        Color1Ring.Stroke = primaryActive ? primaryText : swatchGap;
+        Color2Ring.Stroke = !primaryActive ? primaryText : swatchGap;
+
+        BtnUndo.IsEnabled = _state.CanUndo;
+        BtnRedo.IsEnabled = _state.CanRedo;
+
+        StealthIndicatorDot.Visibility = (_state.IsObsStealthEnabled || _state.IsWindowPinEnabled)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+    }
+
+    private void SetDockButtonState(Button btn, bool active, bool isDanger = false)
+    {
+        FluentDockProps.SetIsVerticalDock(btn, _state.IsToolbarVertical);
+        FluentDockProps.SetIsActiveTool(btn, active);
+        FluentDockProps.SetIsDangerActive(btn, active && isDanger);
+
+        if (active)
+        {
+            btn.Background = isDanger
+                ? FluentThemeManager.GetBrush("FluentDangerSoft", Brushes.Transparent)
+                : FluentThemeManager.GetBrush("FluentControlActive", Brushes.Transparent);
+            btn.BorderBrush = Brushes.Transparent;
+            btn.Foreground = FluentThemeManager.GetBrush("FluentTextPrimary", Brushes.White);
+        }
+        else
+        {
+            btn.Background = Brushes.Transparent;
+            btn.BorderBrush = Brushes.Transparent;
+            btn.Foreground = FluentThemeManager.GetBrush("FluentTextSecondary", Brushes.LightGray);
+        }
+    }
+
+    public void ApplyObsStealth()
+    {
+        if (_hwnd != IntPtr.Zero)
+        {
+            uint affinity = _state.IsObsStealthEnabled
+                ? NativeMethods.WDA_EXCLUDEFROMCAPTURE
+                : NativeMethods.WDA_NONE;
+            NativeMethods.SetWindowDisplayAffinity(_hwnd, affinity);
+        }
+        _popover.ApplyObsStealth();
+        _sideSliders.ApplyObsStealth();
+    }
+
+    private void OnSuppressContextMenu(object sender, ContextMenuEventArgs e) => e.Handled = true;
+
+    private void OnRightButtonDownSuppress(object sender, MouseButtonEventArgs e)
+    {
+        // Prevent Windows / WPF from stealing focus or opening default context menus
+        e.Handled = true;
+    }
+
+    // === INSTANT LEFT-CLICK = IMMEDIATE EXECUTION / TOOL ACTIVATION ===
+
+    private void OnToggleModeClick(object sender, RoutedEventArgs e)
+    {
+        _popover.HidePopover();
+        _state.IsDrawMode = !_state.IsDrawMode;
+        RefreshVisualStates();
+    }
+
+    private void OnSelectToolClick(object sender, RoutedEventArgs e)
+    {
+        _popover.HidePopover();
+        _state.ActiveTool = ToolType.Select;
+        if (!_state.IsDrawMode) _state.IsDrawMode = true;
+        RefreshVisualStates();
+    }
+
+    private void OnPencilButtonClick(object sender, RoutedEventArgs e)
+    {
+        _popover.HidePopover();
+        _state.ActiveBrush = _state.LastPencilKind;
+        _state.ActiveTool = ToolType.Brush;
+        if (!_state.IsDrawMode) _state.IsDrawMode = true;
+        RefreshVisualStates();
+    }
+
+    private void OnPaintBrushButtonClick(object sender, RoutedEventArgs e)
+    {
+        _popover.HidePopover();
+        _state.ActiveBrush = _state.LastPaintBrushKind;
+        _state.ActiveTool = ToolType.Brush;
+        if (!_state.IsDrawMode) _state.IsDrawMode = true;
+        RefreshVisualStates();
+    }
+
+    private void OnEraserButtonClick(object sender, RoutedEventArgs e)
+    {
+        _popover.HidePopover();
+        _state.ActiveTool = _state.LastEraserTool;
+        if (!_state.IsDrawMode) _state.IsDrawMode = true;
+        RefreshVisualStates();
+    }
+
+    private void OnFormsButtonClick(object sender, RoutedEventArgs e)
+    {
+        _popover.HidePopover();
+        _state.ActiveTool = _state.LastShapeTool;
+        if (!_state.IsDrawMode) _state.IsDrawMode = true;
+        RefreshVisualStates();
+    }
+
+    private void OnMarksButtonClick(object sender, RoutedEventArgs e)
+    {
+        _popover.HidePopover();
+        _state.ActiveTool = _state.LastMarkTool;
+        if (!_state.IsDrawMode) _state.IsDrawMode = true;
+        RefreshVisualStates();
+    }
+
+    private void OnTextButtonClick(object sender, RoutedEventArgs e)
+    {
+        _popover.HidePopover();
+        _state.ActiveTool = ToolType.Text;
+        if (!_state.IsDrawMode) _state.IsDrawMode = true;
+        RefreshVisualStates();
+    }
+
+    private void OnPresentationButtonClick(object sender, RoutedEventArgs e)
+    {
+        _popover.HidePopover();
+        _state.ActiveTool = _state.LastPresentationTool;
+        if (!_state.IsDrawMode) _state.IsDrawMode = true;
+        RefreshVisualStates();
+    }
+
+    private void OnColorButtonClick(object sender, RoutedEventArgs e)
+    {
+        _popover.HidePopover();
+        _state.SwapColors();
+        _overlayWindow.ApplyStyleChangesToSelection();
+        RefreshVisualStates();
+    }
+
+    private void OnSettingsButtonClick(object sender, RoutedEventArgs e)
+    {
+        TogglePopover("settings", BtnSettings);
+    }
+
+    // === RIGHT-CLICK = OPEN DEDICATED OPTIONS POPOVER ===
+
+    private void OnPencilRightClick(object sender, MouseButtonEventArgs e)
+    {
+        e.Handled = true;
+        TogglePopover("pencil", BtnPencil);
+    }
+
+    private void OnPaintBrushRightClick(object sender, MouseButtonEventArgs e)
+    {
+        e.Handled = true;
+        TogglePopover("paintbrush", BtnPaintBrush);
+    }
+
+    private void OnEraserRightClick(object sender, MouseButtonEventArgs e)
+    {
+        e.Handled = true;
+        TogglePopover("eraser", BtnEraser);
+    }
+
+    private void OnFormsRightClick(object sender, MouseButtonEventArgs e)
+    {
+        e.Handled = true;
+        TogglePopover("forms", BtnForms);
+    }
+
+    private void OnMarksRightClick(object sender, MouseButtonEventArgs e)
+    {
+        e.Handled = true;
+        TogglePopover("marks", BtnMarks);
+    }
+
+    private void OnTextRightClick(object sender, MouseButtonEventArgs e)
+    {
+        e.Handled = true;
+        TogglePopover("text", BtnText);
+    }
+
+    private void OnPresentationRightClick(object sender, MouseButtonEventArgs e)
+    {
+        e.Handled = true;
+        TogglePopover("pres", BtnPresentation);
+    }
+
+    private void OnColorRightClick(object sender, MouseButtonEventArgs e)
+    {
+        e.Handled = true;
+        TogglePopover("color", BtnColor);
+    }
+
+    private void OnClearRightClick(object sender, MouseButtonEventArgs e)
+    {
+        e.Handled = true;
+        TogglePopover("clear", BtnClear);
+    }
+
+    private void OnSettingsRightClick(object sender, MouseButtonEventArgs e)
+    {
+        e.Handled = true;
+        TogglePopover("settings", BtnSettings);
+    }
+
+    private void TogglePopover(string key, FrameworkElement anchor)
+    {
+        if (_popover.IsEffectivelyOpen && _popover.ActivePopoverKey == key)
+        {
+            _popover.HidePopover();
+            RefreshVisualStates();
+            return;
+        }
+        OpenPopover(key, anchor, isInPlaceRefresh: false);
+    }
+
+    private void OpenPopover(string key, FrameworkElement anchor, bool isInPlaceRefresh = false)
+    {
+        UIElement content = BuildPopoverContent(key, anchor);
+        _popover.ShowPopover(key, content, anchor, _state.IsToolbarVertical, isInPlaceRefresh);
+        RefreshVisualStates();
+    }
+
+    private UIElement BuildPopoverContent(string key, FrameworkElement anchor) => key switch
+    {
+        "color" => new ColorPopoverView(
+            _state,
+            col =>
+            {
+                _overlayWindow.ApplyColorToSelection(col, _state.ActiveColorSlot);
+                RefreshVisualStates();
+            },
+            () =>
+            {
+                _overlayWindow.ApplyStyleChangesToSelection();
+                OpenPopover("color", anchor, isInPlaceRefresh: true);
+            },
+            () => _overlayWindow.ApplyStyleChangesToSelection(),
+            () =>
+            {
+                _popover.HidePopover(immediate: true);
+                _state.ActiveTool = ToolType.Eyedropper;
+                _state.IsDrawMode = true;
+            },
+            () => OpenPopover("color", anchor, isInPlaceRefresh: true)),
+
+        "pencil" => new PencilPopoverView(
+            _state,
+            pencil =>
+            {
+                _state.ActiveBrush = pencil;
+                _state.ActiveTool = ToolType.Brush;
+                _state.IsDrawMode = true;
+                _onSaveSettings?.Invoke();
+            },
+            () => OpenPopover("pencil", anchor, isInPlaceRefresh: true),
+            () => _onSaveSettings?.Invoke()),
+
+        "paintbrush" => new BrushPopoverView(
+            _state,
+            brush =>
+            {
+                _state.ActiveBrush = brush;
+                _state.ActiveTool = ToolType.Brush;
+                _state.IsDrawMode = true;
+                _onSaveSettings?.Invoke();
+            },
+            () => OpenPopover("paintbrush", anchor, isInPlaceRefresh: true),
+            () => _onSaveSettings?.Invoke()),
+
+        "eraser" => ToolPopovers.BuildEraserPopover(
+            _state,
+            eraserTool =>
+            {
+                _state.ActiveTool = eraserTool;
+                _state.IsDrawMode = true;
+            },
+            () => OpenPopover("eraser", anchor, isInPlaceRefresh: true)),
+
+        "forms" => ToolPopovers.BuildFormsPopover(
+            _state,
+            tool =>
+            {
+                _state.ActiveTool = tool;
+                _state.IsDrawMode = true;
+            },
+            () =>
+            {
+                _overlayWindow.ApplyStyleChangesToSelection();
+                _onSaveSettings?.Invoke();
+            },
+            () => OpenPopover("forms", anchor, isInPlaceRefresh: true)),
+
+        "marks" => new MarksPopoverView(
+            _state,
+            _layerManager,
+            tool =>
+            {
+                _state.ActiveTool = tool;
+                _state.IsDrawMode = true;
+                _onSaveSettings?.Invoke();
+            },
+            () =>
+            {
+                _overlayWindow.ApplyStyleChangesToSelection();
+                _onSaveSettings?.Invoke();
+            },
+            () => OpenPopover("marks", anchor, isInPlaceRefresh: true)),
+
+        "text" => new TextStylePopoverView(
+            _state,
+            () => _overlayWindow.ApplyTextStyleToSelectionAndEditor(),
+            () => OpenPopover("text", anchor, isInPlaceRefresh: true)),
+
+        "pres" => ToolPopovers.BuildPresentationPopover(
+            _state,
+            _layerManager,
+            tool =>
+            {
+                _state.ActiveTool = tool;
+                _state.IsDrawMode = true;
+            },
+            () =>
+            {
+                _popover.HidePopover();
+                RefreshVisualStates();
+            },
+            () => OpenPopover("pres", anchor, isInPlaceRefresh: true)),
+
+        "clear" => ToolPopovers.BuildClearPopover(
+            _state,
+            _layerManager,
+            () =>
+            {
+                _popover.HidePopover();
+                RefreshVisualStates();
+            },
+            () => OpenPopover("clear", anchor, isInPlaceRefresh: true)),
+
+        "settings" => ToolPopovers.BuildSettingsPopover(
+            _state,
+            _layerManager,
+            () =>
+            {
+                _state.IsObsStealthEnabled = !_state.IsObsStealthEnabled;
+                ApplyObsStealth();
+                _onSaveSettings?.Invoke();
+            },
+            () =>
+            {
+                _state.IsLightTheme = !_state.IsLightTheme;
+                RefreshThemeBackdrop();
+                _onSaveSettings?.Invoke();
+            },
+            () =>
+            {
+                _state.UseSystemAccentColor = !_state.UseSystemAccentColor;
+                RefreshThemeBackdrop();
+                _onSaveSettings?.Invoke();
+            },
+            lang =>
+            {
+                _state.LanguageCode = lang;
+                L.SetLanguage(lang);
+                _onSaveSettings?.Invoke();
+                OpenPopover("settings", anchor, isInPlaceRefresh: true);
+            },
+            () =>
+            {
+                _state.SmoothAnimationsEnabled = !_state.SmoothAnimationsEnabled;
+                _onSaveSettings?.Invoke();
+            },
+            () =>
+            {
+                _popover.HidePopover(immediate: true);
+                FlipOrientation();
+                _onSaveSettings?.Invoke();
+            },
+            () =>
+            {
+                _popover.HidePopover(immediate: true);
+                Hide();
+                _sideSliders.UpdateVisibilityForMode(false);
+            },
+            () => Application.Current.Shutdown(),
+            () =>
+            {
+                _onSaveSettings?.Invoke();
+                OpenPopover("settings", anchor, isInPlaceRefresh: true);
+            }),
+
+        _ => new Border()
+    };
+
+    private void OnUndoClick(object sender, RoutedEventArgs e)
+    {
+        _popover.HidePopover();
+        _layerManager.Undo();
+        RefreshVisualStates();
+    }
+
+    private void OnRedoClick(object sender, RoutedEventArgs e)
+    {
+        _popover.HidePopover();
+        _layerManager.Redo();
+        RefreshVisualStates();
+    }
+
+    private void OnClearClick(object sender, RoutedEventArgs e)
+    {
+        _popover.HidePopover();
+        _layerManager.ClearActiveLayer();
+        RefreshVisualStates();
+    }
+
+    public void FlipOrientation()
+    {
+        _state.IsToolbarVertical = !_state.IsToolbarVertical;
+        ApplyOrientation(_state.IsToolbarVertical);
+        RefreshVisualStates();
+        Dispatcher.BeginInvoke(() =>
+        {
+            ClampToMonitorWorkArea();
+            _sideSliders.ClampToMonitorWorkArea();
+        });
+    }
+
+    private void ApplyOrientation(bool vertical)
+    {
+        var orient = vertical ? Orientation.Vertical : Orientation.Horizontal;
+        RootStack.Orientation = orient;
+        HistoryCluster.Orientation = orient;
+        OuterShell.Padding = new Thickness(5);
+
+        if (vertical)
+        {
+            SizeToContent = SizeToContent.Height;
+            Width = 48;
+            Height = double.NaN;
+            DragGrip.Margin = new Thickness(0, 0, 0, 3);
+            GripPath.Data = Geometry.Parse("M2,2 A1.2,1.2 0 1 1 2,4.4 A1.2,1.2 0 1 1 2,2 M7,2 A1.2,1.2 0 1 1 7,4.4 A1.2,1.2 0 1 1 7,2 M12,2 A1.2,1.2 0 1 1 12,4.4 A1.2,1.2 0 1 1 12,2");
+            GripPath.Width = 14;
+            GripPath.Height = 4.5;
+        }
+        else
+        {
+            SizeToContent = SizeToContent.Width;
+            Height = 48;
+            Width = double.NaN;
+            DragGrip.Margin = new Thickness(0, 0, 3, 0);
+            GripPath.Data = Geometry.Parse("M2,2 A1.2,1.2 0 1 1 2,4.4 A1.2,1.2 0 1 1 2,2 M2,7 A1.2,1.2 0 1 1 2,9.4 A1.2,1.2 0 1 1 2,7 M2,12 A1.2,1.2 0 1 1 2,14.4 A1.2,1.2 0 1 1 2,12");
+            GripPath.Width = 4.5;
+            GripPath.Height = 14;
+        }
+
+        Border[] seps = [Sep1, Sep2, Sep3, Sep4];
+        foreach (var sep in seps)
+        {
+            if (vertical)
+            {
+                sep.Width = 20;
+                sep.Height = 1;
+                sep.Margin = new Thickness(0, 4, 0, 4);
+            }
+            else
+            {
+                sep.Width = 1;
+                sep.Height = 20;
+                sep.Margin = new Thickness(4, 0, 4, 0);
+            }
+        }
+    }
+
+    private void OnDragGripMouseDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ChangedButton != MouseButton.Left)
+            return;
+
+        _popover.HidePopover();
+        _isDragging = true;
+        _dragStartScreenDip = GetCursorDip();
+        _windowStartPos = new Point(Left, Top);
+        DragGrip.CaptureMouse();
+        e.Handled = true;
+    }
+
+    private void OnDragGripMouseMove(object sender, MouseEventArgs e)
+    {
+        if (!_isDragging)
+            return;
+
+        var cur = GetCursorDip();
+        Left = _windowStartPos.X + (cur.X - _dragStartScreenDip.X);
+        Top = _windowStartPos.Y + (cur.Y - _dragStartScreenDip.Y);
+        ClampToMonitorWorkArea();
+    }
+
+    private void OnDragGripMouseUp(object sender, MouseButtonEventArgs e)
+    {
+        if (!_isDragging)
+            return;
+
+        _isDragging = false;
+        DragGrip.ReleaseMouseCapture();
+        ClampToMonitorWorkArea();
+        _onSaveSettings?.Invoke();
+        e.Handled = true;
+    }
+
+    private Point GetCursorDip()
+    {
+        if (!NativeMethods.GetCursorPos(out var pt))
+            return new Point(Left, Top);
+
+        var source = PresentationSource.FromVisual(this);
+        if (source?.CompositionTarget is not null)
+            return source.CompositionTarget.TransformFromDevice.Transform(new Point(pt.X, pt.Y));
+
+        return new Point(pt.X, pt.Y);
+    }
+}
