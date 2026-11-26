@@ -472,7 +472,8 @@ public sealed class ColorPopoverView : StackPanel
     private void ApplyHsvPreview()
     {
         var col = ColorPaletteData.FromHsv(_hue, _sat, _val);
-        _state.IsNoFill = false;
+        if (_state.ActiveColorSlot == ColorSlot.Secondary)
+            _state.IsNoFill = false;
         _state.SetActiveColorLive(col);
         if (_onLiveColorPreview is not null)
             _onLiveColorPreview(col);
@@ -516,25 +517,27 @@ public sealed class ColorPopoverView : StackPanel
         if (ColorPaletteData.TryParseHex(_hexBox.Text, out var parsed))
         {
             (_hue, _sat, _val) = ColorPaletteData.ToHsv(parsed);
-            _state.IsNoFill = false;
+            if (_state.ActiveColorSlot == ColorSlot.Secondary)
+                _state.IsNoFill = false;
             _state.ActiveColor = parsed;
             _onColorPicked(parsed);
 
             if (_svCanvasBorder.Tag is Rectangle hueBg)
             {
                 var pureHue = ColorPaletteData.FromHsv(_hue, 1f, 1f);
-                hueBg.Fill = new SolidColorBrush(Color.FromRgb(pureHue.Red, pureHue.Green, pureHue.Blue));
+                hueBg.Fill = PopoverUi.MakeFrozenBrush(Color.FromRgb(pureHue.Red, pureHue.Green, pureHue.Blue));
             }
             Canvas.SetLeft(_svThumb, Math.Clamp(_sat * 242.0 - 6.0, 0, 230));
             Canvas.SetTop(_svThumb, Math.Clamp((1.0 - _val) * 116.0 - 6.0, 0, 104));
             Canvas.SetLeft(_hueThumb, Math.Clamp(_hue / 360.0 * 242.0 - 4.0, 0, 234));
-            _previewDot.Fill = new SolidColorBrush(Color.FromRgb(parsed.Red, parsed.Green, parsed.Blue));
+            _previewDot.Fill = PopoverUi.MakeFrozenBrush(Color.FromRgb(parsed.Red, parsed.Green, parsed.Blue));
         }
     }
 
     private void SelectColor(SKColor col)
     {
-        _state.IsNoFill = false;
+        if (_state.ActiveColorSlot == ColorSlot.Secondary)
+            _state.IsNoFill = false;
         _state.ActiveColor = col;
         (_hue, _sat, _val) = ColorPaletteData.ToHsv(col);
         _onColorPicked(col);

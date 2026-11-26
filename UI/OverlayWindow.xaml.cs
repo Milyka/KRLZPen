@@ -629,7 +629,8 @@ public partial class OverlayWindow : Window
         if (_state.ActiveTool == ToolType.Eyedropper)
         {
             SampleEyedropperPixel();
-            _state.IsNoFill = false;
+            if (_state.ActiveColorSlot == ColorSlot.Secondary)
+                _state.IsNoFill = false;
             _state.ActiveColor = _eyedropperColor;
             string slotLabel = _state.ActiveColorSlot == ColorSlot.Primary ? L.T("color.c1") : L.T("color.c2");
             ShowToast(L.F("toast.sampled", ColorPaletteData.ToHex(_eyedropperColor), slotLabel), 1.8);

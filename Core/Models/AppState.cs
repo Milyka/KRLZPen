@@ -1143,6 +1143,8 @@ public sealed class AppState : INotifyPropertyChanged
         set => SetField(ref _isToolbarVertical, value);
     }
 
+    public double SettingsScrollOffset { get; set; }
+
     private bool SetField<T>(ref T field, T value, [CallerMemberName] string? propertyName = null)
     {
         if (EqualityComparer<T>.Default.Equals(field, value))

@@ -23,7 +23,7 @@ public static class ToolPopovers
 {
     private static Brush ShapeIconMono => PopoverUi.TextPrimary;
 
-    private static Border BuildHoldToSnapCard(AppState state, Action onRefreshSelf)
+    private static Border BuildHoldToSnapCard(AppState state, Action onRefreshSelf, Action? onSaveSettings = null)
     {
         var stack = new StackPanel();
         var headerRow = new DockPanel { Margin = new Thickness(0, 0, 0, state.HoldToSnapEnabled ? 4 : 0) };
@@ -61,7 +61,7 @@ public static class ToolPopovers
                 state.HoldToSnapSeconds,
                 v => $"{v:0.0}s",
                 v => state.HoldToSnapSeconds = (float)Math.Round(v, 1),
-                onDragCompleted: onRefreshSelf));
+                onDragCompleted: onSaveSettings ?? onRefreshSelf));
         }
 
         return PopoverUi.MakeSectionCard(stack, new Thickness(0, 6, 0, 0), new Thickness(9, 7, 9, 7));
@@ -588,7 +588,8 @@ public static class ToolPopovers
         Action onFlipOrientation,
         Action onCollapseToTray,
         Action onExit,
-        Action onRefreshSelf)
+        Action onRefreshSelf,
+        Action? onSaveSettings = null)
     {
         var root = new StackPanel { Width = 266 };
         root.Children.Add(PopoverUi.MakeSectionLabel(L.T("settings.title")));
@@ -686,7 +687,7 @@ public static class ToolPopovers
             isActive: startupEnabled,
             trailingText: startupEnabled ? L.T("common.on") : L.T("common.off")));
 
-        root.Children.Add(BuildHoldToSnapCard(state, onRefreshSelf));
+        root.Children.Add(BuildHoldToSnapCard(state, onRefreshSelf, onSaveSettings));
 
         root.Children.Add(PopoverUi.MakeDivider(new Thickness(0, 6, 0, 6)));
 
@@ -701,13 +702,20 @@ public static class ToolPopovers
         var exitIcon = IconFactory.MakeStrokePath("M4.5,4.5 L13.5,13.5 M13.5,4.5 L4.5,13.5", PopoverUi.Danger, 13, 1.6);
         root.Children.Add(PopoverUi.CreateActionRowButton(L.T("settings.exit"), exitIcon, onExit));
 
-        return new ScrollViewer
+        var settingsScroll = new ScrollViewer
         {
             MaxHeight = 560,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             Content = root
         };
+        settingsScroll.ScrollChanged += (_, _) => state.SettingsScrollOffset = settingsScroll.VerticalOffset;
+        if (state.SettingsScrollOffset > 0.5)
+        {
+            double savedOffset = state.SettingsScrollOffset;
+            settingsScroll.Loaded += (_, _) => settingsScroll.ScrollToVerticalOffset(savedOffset);
+        }
+        return settingsScroll;
     }
 
     private static Border BuildAboutCard()

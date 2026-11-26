@@ -772,7 +772,8 @@ public partial class ToolbarWindow : Window
             {
                 _onSaveSettings?.Invoke();
                 OpenPopover("settings", anchor, isInPlaceRefresh: true);
-            }),
+            },
+            onSaveSettings: () => _onSaveSettings?.Invoke()),
 
         _ => new Border()
     };
