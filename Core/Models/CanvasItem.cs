@@ -934,6 +934,7 @@ public sealed class BlurRedactItem : CanvasItem
     }
 
     public bool IsFreehandPath => Mode == RedactMode.FreehandBrush || Shape == RedactShapeKind.Freehand;
+    public bool IsDisposed { get; private set; }
 
     public override SKRect GetBounds()
     {
@@ -1028,6 +1029,7 @@ public sealed class BlurRedactItem : CanvasItem
 
     public override void Dispose()
     {
+        IsDisposed = true;
         RawCaptureBitmap = null;
         RedactedBitmap = null;
     }

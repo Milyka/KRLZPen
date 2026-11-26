@@ -110,6 +110,14 @@ public sealed class AppState : INotifyPropertyChanged
     private SKColor _secondaryColor = new(0x00, 0xD8, 0xFF);
     private ColorSlot _activeColorSlot = ColorSlot.Primary;
     private bool _isNoFill;
+    private ShapeFillStyle _lastNonEmptyShapeFillStyle = ShapeFillStyle.SolidFill;
+    private float _lastNonZeroTextBgOpacity = 0.88f;
+
+    // Transient in-session popover UI state preserved across in-place refreshes
+    public bool IsMoreColorsExpanded { get; set; }
+    public string TextFontSearchQuery { get; set; } = string.Empty;
+    public double TextFontScrollOffset { get; set; }
+    public double FormsScrollOffset { get; set; }
 
     private readonly List<SKColor> _recentColors =
     [
@@ -583,6 +591,9 @@ public sealed class AppState : INotifyPropertyChanged
         get => _secondaryColor;
         set
         {
+            if (_isNoFill)
+                IsNoFill = false;
+
             if (SetField(ref _secondaryColor, value))
             {
                 OnPropertyChanged(nameof(ActiveColor));
@@ -629,13 +640,72 @@ public sealed class AppState : INotifyPropertyChanged
         StateVisualChanged?.Invoke();
     }
 
+    /// <summary>
+    /// Updates ActiveColor live during continuous HSV dragging without flooding RecentColors.
+    /// Call PushRecentColor(col) once on mouse-up to commit to the Recent Colors strip.
+    /// </summary>
+    public void SetActiveColorLive(SKColor color)
+    {
+        if (_activeColorSlot == ColorSlot.Primary)
+        {
+            if (SetField(ref _primaryColor, color, nameof(PrimaryColor)))
+            {
+                OnPropertyChanged(nameof(ActiveColor));
+                OnPropertyChanged(nameof(ActiveColorHex));
+                StateVisualChanged?.Invoke();
+            }
+        }
+        else
+        {
+            if (_isNoFill)
+                IsNoFill = false;
+
+            if (SetField(ref _secondaryColor, color, nameof(SecondaryColor)))
+            {
+                OnPropertyChanged(nameof(ActiveColor));
+                OnPropertyChanged(nameof(ActiveColorHex));
+                StateVisualChanged?.Invoke();
+            }
+        }
+    }
+
     public bool IsNoFill
     {
         get => _isNoFill;
         set
         {
+            bool wasNoFill = _isNoFill;
             if (SetField(ref _isNoFill, value))
+            {
+                if (value)
+                {
+                    if (_shapeFillStyle != ShapeFillStyle.NoFill)
+                        _lastNonEmptyShapeFillStyle = _shapeFillStyle;
+                    if (_textBackgroundOpacity > 0.01f)
+                        _lastNonZeroTextBgOpacity = _textBackgroundOpacity;
+
+                    _shapeFillStyle = ShapeFillStyle.NoFill;
+                    OnPropertyChanged(nameof(ShapeFillStyle));
+                    _textBackgroundOpacity = 0f;
+                    OnPropertyChanged(nameof(TextBackgroundOpacity));
+                }
+                else if (wasNoFill)
+                {
+                    if (_shapeFillStyle == ShapeFillStyle.NoFill)
+                    {
+                        _shapeFillStyle = _lastNonEmptyShapeFillStyle == ShapeFillStyle.NoFill
+                            ? ShapeFillStyle.SolidFill
+                            : _lastNonEmptyShapeFillStyle;
+                        OnPropertyChanged(nameof(ShapeFillStyle));
+                    }
+                    if (_textBackgroundOpacity <= 0.01f)
+                    {
+                        _textBackgroundOpacity = _lastNonZeroTextBgOpacity > 0.05f ? _lastNonZeroTextBgOpacity : 0.88f;
+                        OnPropertyChanged(nameof(TextBackgroundOpacity));
+                    }
+                }
                 StateVisualChanged?.Invoke();
+            }
         }
     }
 
@@ -674,6 +744,9 @@ public sealed class AppState : INotifyPropertyChanged
         get => _shapeFillStyle;
         set
         {
+            if (value != ShapeFillStyle.NoFill)
+                _lastNonEmptyShapeFillStyle = value;
+
             if (SetField(ref _shapeFillStyle, value))
             {
                 _isNoFill = value == ShapeFillStyle.NoFill;
@@ -910,7 +983,14 @@ public sealed class AppState : INotifyPropertyChanged
     public float TextBackgroundOpacity
     {
         get => _textBackgroundOpacity;
-        set { if (SetField(ref _textBackgroundOpacity, Math.Clamp(value, 0f, 1f))) StateVisualChanged?.Invoke(); }
+        set
+        {
+            float clamped = Math.Clamp(value, 0f, 1f);
+            if (clamped > 0.01f)
+                _lastNonZeroTextBgOpacity = clamped;
+            if (SetField(ref _textBackgroundOpacity, clamped))
+                StateVisualChanged?.Invoke();
+        }
     }
 
     public float TextCornerRadius

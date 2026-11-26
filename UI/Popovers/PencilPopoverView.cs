@@ -123,11 +123,8 @@ public sealed class PencilPopoverView : StackPanel
                 100,
                 state.StandardPencilProfile.Smoothing * 100.0,
                 v => $"{(int)Math.Round(v)}%",
-                v =>
-                {
-                    state.StandardPencilProfile.Smoothing = (float)(v / 100.0);
-                    onSettingChanged?.Invoke();
-                }));
+                v => state.StandardPencilProfile.Smoothing = (float)(v / 100.0),
+                onDragCompleted: () => onSettingChanged?.Invoke()));
         }
         else if (currentPencil == BrushKind.SketchPencil)
         {
@@ -166,8 +163,8 @@ public sealed class PencilPopoverView : StackPanel
                 {
                     state.SketchGrainIntensity = (float)(v / 100.0);
                     RefreshLivePreview(currentPencil);
-                    onSettingChanged?.Invoke();
-                }));
+                },
+                onDragCompleted: () => onSettingChanged?.Invoke()));
         }
         else
         {
@@ -181,8 +178,8 @@ public sealed class PencilPopoverView : StackPanel
                 {
                     state.RibbonTaperStrength = (float)(v / 100.0);
                     RefreshLivePreview(currentPencil);
-                    onSettingChanged?.Invoke();
-                }));
+                },
+                onDragCompleted: () => onSettingChanged?.Invoke()));
 
             optsStack.Children.Add(PopoverUi.CreateLabeledSlider(
                 L.T("brushes.velocity"),
@@ -194,8 +191,8 @@ public sealed class PencilPopoverView : StackPanel
                 {
                     state.RibbonVelocitySensitivity = (float)(v / 100.0);
                     RefreshLivePreview(currentPencil);
-                    onSettingChanged?.Invoke();
-                }));
+                },
+                onDragCompleted: () => onSettingChanged?.Invoke()));
         }
 
         Children.Add(PopoverUi.MakeSectionCard(optsStack, new Thickness(0, 6, 0, 0), new Thickness(9, 7, 9, 7)));

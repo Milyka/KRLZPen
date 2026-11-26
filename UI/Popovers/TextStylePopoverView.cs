@@ -20,13 +20,25 @@ public sealed class TextStylePopoverView : StackPanel
     private readonly AppState _state;
     private readonly Action _onStyleChanged;
     private readonly Action _onRefreshSelf;
+    private readonly Action? _onBeginSliderDrag;
+    private readonly Action? _onLiveSliderPreview;
+    private readonly Action? _onCommitSliderDrag;
     private readonly StackPanel _fontListPanel;
 
-    public TextStylePopoverView(AppState state, Action onStyleChanged, Action onRefreshSelf)
+    public TextStylePopoverView(
+        AppState state,
+        Action onStyleChanged,
+        Action onRefreshSelf,
+        Action? onBeginSliderDrag = null,
+        Action? onLiveSliderPreview = null,
+        Action? onCommitSliderDrag = null)
     {
         _state = state;
         _onStyleChanged = onStyleChanged;
         _onRefreshSelf = onRefreshSelf;
+        _onBeginSliderDrag = onBeginSliderDrag;
+        _onLiveSliderPreview = onLiveSliderPreview;
+        _onCommitSliderDrag = onCommitSliderDrag;
 
         Width = 316;
 
@@ -60,6 +72,7 @@ public sealed class TextStylePopoverView : StackPanel
 
         var searchBox = new TextBox
         {
+            Text = state.TextFontSearchQuery,
             Height = 27,
             FontSize = 11.5,
             Margin = new Thickness(0, 0, 0, 5),
@@ -68,8 +81,12 @@ public sealed class TextStylePopoverView : StackPanel
         body.Children.Add(searchBox);
 
         _fontListPanel = new StackPanel();
-        PopulateFonts(string.Empty);
-        searchBox.TextChanged += (_, _) => PopulateFonts(searchBox.Text);
+        PopulateFonts(state.TextFontSearchQuery);
+        searchBox.TextChanged += (_, _) =>
+        {
+            state.TextFontSearchQuery = searchBox.Text;
+            PopulateFonts(searchBox.Text);
+        };
 
         var fontScroll = new ScrollViewer
         {
@@ -77,6 +94,12 @@ public sealed class TextStylePopoverView : StackPanel
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             Background = Brushes.Transparent,
             Content = _fontListPanel
+        };
+        fontScroll.ScrollChanged += (_, e) => state.TextFontScrollOffset = e.VerticalOffset;
+        fontScroll.Loaded += (_, _) =>
+        {
+            if (state.TextFontScrollOffset > 0)
+                fontScroll.ScrollToVerticalOffset(state.TextFontScrollOffset);
         };
         body.Children.Add(PopoverUi.MakeSectionCard(fontScroll, new Thickness(0, 0, 0, 6), new Thickness(2, 2, 2, 2)));
 
@@ -237,7 +260,9 @@ public sealed class TextStylePopoverView : StackPanel
                 10,
                 state.TextOutlineWidth,
                 v => $"{v:0.0} px",
-                v => { state.TextOutlineWidth = (float)v; onStyleChanged(); }));
+                v => { state.TextOutlineWidth = (float)v; PreviewSliderChange(); },
+                onDragStarted: () => _onBeginSliderDrag?.Invoke(),
+                onDragCompleted: () => _onCommitSliderDrag?.Invoke()));
         }
 
         // 6. Typography & Box Polish Sliders
@@ -247,7 +272,9 @@ public sealed class TextStylePopoverView : StackPanel
             12,
             state.TextLetterSpacing,
             v => $"{v:0.0} px",
-            v => { state.TextLetterSpacing = (float)v; onStyleChanged(); }));
+            v => { state.TextLetterSpacing = (float)v; PreviewSliderChange(); },
+            onDragStarted: () => _onBeginSliderDrag?.Invoke(),
+            onDragCompleted: () => _onCommitSliderDrag?.Invoke()));
 
         body.Children.Add(PopoverUi.CreateLabeledSlider(
             L.T("text.line_height"),
@@ -255,7 +282,9 @@ public sealed class TextStylePopoverView : StackPanel
             2.0,
             state.TextLineHeight,
             v => $"{v:0.00}x",
-            v => { state.TextLineHeight = (float)v; onStyleChanged(); }));
+            v => { state.TextLineHeight = (float)v; PreviewSliderChange(); },
+            onDragStarted: () => _onBeginSliderDrag?.Invoke(),
+            onDragCompleted: () => _onCommitSliderDrag?.Invoke()));
 
         body.Children.Add(PopoverUi.CreateLabeledSlider(
             L.T("text.bg_opacity"),
@@ -263,7 +292,9 @@ public sealed class TextStylePopoverView : StackPanel
             100,
             state.TextBackgroundOpacity * 100.0,
             v => $"{(int)Math.Round(v)}%",
-            v => { state.TextBackgroundOpacity = (float)(v / 100.0); onStyleChanged(); }));
+            v => { state.TextBackgroundOpacity = (float)(v / 100.0); PreviewSliderChange(); },
+            onDragStarted: () => _onBeginSliderDrag?.Invoke(),
+            onDragCompleted: () => _onCommitSliderDrag?.Invoke()));
 
         body.Children.Add(PopoverUi.CreateLabeledSlider(
             L.T("text.corner_radius"),
@@ -271,7 +302,9 @@ public sealed class TextStylePopoverView : StackPanel
             24,
             state.TextCornerRadius,
             v => $"{v:0} px",
-            v => { state.TextCornerRadius = (float)v; onStyleChanged(); }));
+            v => { state.TextCornerRadius = (float)v; PreviewSliderChange(); },
+            onDragStarted: () => _onBeginSliderDrag?.Invoke(),
+            onDragCompleted: () => _onCommitSliderDrag?.Invoke()));
 
         Children.Add(new ScrollViewer
         {
@@ -279,6 +312,14 @@ public sealed class TextStylePopoverView : StackPanel
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             Content = body
         });
+    }
+
+    private void PreviewSliderChange()
+    {
+        if (_onLiveSliderPreview is not null)
+            _onLiveSliderPreview();
+        else
+            _onStyleChanged();
     }
 
     private void PopulateFonts(string query)

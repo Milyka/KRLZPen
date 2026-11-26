@@ -22,9 +22,12 @@ public sealed class ColorPopoverView : StackPanel
     private readonly AppState _state;
     private readonly Action<SKColor> _onColorPicked;
     private readonly Action _onNoFillToggled;
-    private readonly Action _onOpacityChanged;
+    private readonly Action _onOpacityPreview;
     private readonly Action _onStartEyedropper;
     private readonly Action _onRefreshSelf;
+    private readonly Action? _onBeginLiveDrag;
+    private readonly Action<SKColor>? _onLiveColorPreview;
+    private readonly Action? _onCommitLiveDrag;
 
     private readonly StackPanel _moreColorsPanel;
     private readonly Border _svCanvasBorder;
@@ -45,16 +48,22 @@ public sealed class ColorPopoverView : StackPanel
         AppState state,
         Action<SKColor> onColorPicked,
         Action onNoFillToggled,
-        Action onOpacityChanged,
+        Action onOpacityPreview,
         Action onStartEyedropper,
-        Action onRefreshSelf)
+        Action onRefreshSelf,
+        Action? onBeginLiveDrag = null,
+        Action<SKColor>? onLiveColorPreview = null,
+        Action? onCommitLiveDrag = null)
     {
         _state = state;
         _onColorPicked = onColorPicked;
         _onNoFillToggled = onNoFillToggled;
-        _onOpacityChanged = onOpacityChanged;
+        _onOpacityPreview = onOpacityPreview;
         _onStartEyedropper = onStartEyedropper;
         _onRefreshSelf = onRefreshSelf;
+        _onBeginLiveDrag = onBeginLiveDrag;
+        _onLiveColorPreview = onLiveColorPreview;
+        _onCommitLiveDrag = onCommitLiveDrag;
 
         Width = 276;
         (_hue, _sat, _val) = ColorPaletteData.ToHsv(state.ActiveColor);
@@ -152,12 +161,8 @@ public sealed class ColorPopoverView : StackPanel
             noFillIcon,
             () =>
             {
+                // AppState.IsNoFill automatically syncs ShapeFillStyle and TextBackgroundOpacity in both directions
                 _state.IsNoFill = !_state.IsNoFill;
-                if (_state.IsNoFill)
-                {
-                    _state.ShapeFillStyle = ShapeFillStyle.NoFill;
-                    _state.TextBackgroundOpacity = 0f;
-                }
                 _onNoFillToggled();
             },
             isActive: _state.IsNoFill,
@@ -174,10 +179,10 @@ public sealed class ColorPopoverView : StackPanel
                 _onRefreshSelf();
             }));
 
-        // Expandable inline More Colors... section
+        // Expandable inline More Colors... section (persists expanded state across in-place refreshes)
         _moreColorsPanel = new StackPanel
         {
-            Visibility = Visibility.Collapsed,
+            Visibility = _state.IsMoreColorsExpanded ? Visibility.Visible : Visibility.Collapsed,
             Margin = new Thickness(0, 6, 0, 2)
         };
 
@@ -201,9 +206,10 @@ public sealed class ColorPopoverView : StackPanel
             spectrumIcon,
             () =>
             {
-                _moreColorsPanel.Visibility = _moreColorsPanel.Visibility == Visibility.Visible
-                    ? Visibility.Collapsed
-                    : Visibility.Visible;
+                _state.IsMoreColorsExpanded = !_state.IsMoreColorsExpanded;
+                _moreColorsPanel.Visibility = _state.IsMoreColorsExpanded
+                    ? Visibility.Visible
+                    : Visibility.Collapsed;
             },
             trailingText: "HSV / Hex"));
 
@@ -257,8 +263,10 @@ public sealed class ColorPopoverView : StackPanel
             v =>
             {
                 _state.StrokeOpacity = (float)(v / 100.0);
-                _onOpacityChanged();
-            }));
+                _onOpacityPreview();
+            },
+            onDragStarted: () => _onBeginLiveDrag?.Invoke(),
+            onDragCompleted: () => _onCommitLiveDrag?.Invoke()));
 
         Children.Add(_moreColorsPanel);
         UpdateSpectrumVisuals();
@@ -352,6 +360,7 @@ public sealed class ColorPopoverView : StackPanel
         border.MouseLeftButtonDown += (_, e) =>
         {
             _isDraggingSv = true;
+            _onBeginLiveDrag?.Invoke();
             border.CaptureMouse();
             UpdateSvFromPoint(e.GetPosition(canvas));
             e.Handled = true;
@@ -367,6 +376,7 @@ public sealed class ColorPopoverView : StackPanel
             {
                 _isDraggingSv = false;
                 border.ReleaseMouseCapture();
+                CommitHsvSelection();
                 e.Handled = true;
             }
         };
@@ -422,6 +432,7 @@ public sealed class ColorPopoverView : StackPanel
         border.MouseLeftButtonDown += (_, e) =>
         {
             _isDraggingHue = true;
+            _onBeginLiveDrag?.Invoke();
             border.CaptureMouse();
             UpdateHueFromX(e.GetPosition(canvas).X);
             e.Handled = true;
@@ -437,6 +448,7 @@ public sealed class ColorPopoverView : StackPanel
             {
                 _isDraggingHue = false;
                 border.ReleaseMouseCapture();
+                CommitHsvSelection();
                 e.Handled = true;
             }
         };
@@ -448,22 +460,32 @@ public sealed class ColorPopoverView : StackPanel
     {
         _sat = (float)Math.Clamp(pt.X / 242.0, 0.0, 1.0);
         _val = (float)Math.Clamp(1.0 - pt.Y / 116.0, 0.0, 1.0);
-        ApplyHsvSelection();
+        ApplyHsvPreview();
     }
 
     private void UpdateHueFromX(double x)
     {
         _hue = (float)Math.Clamp(x / 242.0 * 360.0, 0.0, 359.9);
-        ApplyHsvSelection();
+        ApplyHsvPreview();
     }
 
-    private void ApplyHsvSelection()
+    private void ApplyHsvPreview()
     {
         var col = ColorPaletteData.FromHsv(_hue, _sat, _val);
         _state.IsNoFill = false;
-        _state.ActiveColor = col;
-        _onColorPicked(col);
+        _state.SetActiveColorLive(col);
+        if (_onLiveColorPreview is not null)
+            _onLiveColorPreview(col);
+        else
+            _onColorPicked(col);
         UpdateSpectrumVisuals();
+    }
+
+    private void CommitHsvSelection()
+    {
+        var col = ColorPaletteData.FromHsv(_hue, _sat, _val);
+        _state.PushRecentColor(col);
+        _onCommitLiveDrag?.Invoke();
     }
 
     private void UpdateSpectrumVisuals()
@@ -471,7 +493,7 @@ public sealed class ColorPopoverView : StackPanel
         if (_svCanvasBorder.Tag is Rectangle hueBg)
         {
             var pureHue = ColorPaletteData.FromHsv(_hue, 1f, 1f);
-            hueBg.Fill = new SolidColorBrush(Color.FromRgb(pureHue.Red, pureHue.Green, pureHue.Blue));
+            hueBg.Fill = PopoverUi.MakeFrozenBrush(Color.FromRgb(pureHue.Red, pureHue.Green, pureHue.Blue));
         }
 
         Canvas.SetLeft(_svThumb, Math.Clamp(_sat * 242.0 - 6.0, 0, 230));
@@ -479,7 +501,7 @@ public sealed class ColorPopoverView : StackPanel
         Canvas.SetLeft(_hueThumb, Math.Clamp(_hue / 360.0 * 242.0 - 4.0, 0, 234));
 
         var col = _state.ActiveColor;
-        _previewDot.Fill = new SolidColorBrush(Color.FromRgb(col.Red, col.Green, col.Blue));
+        _previewDot.Fill = PopoverUi.MakeFrozenBrush(Color.FromRgb(col.Red, col.Green, col.Blue));
 
         _suppressHexChange = true;
         _hexBox.Text = ColorPaletteData.ToHex(col);

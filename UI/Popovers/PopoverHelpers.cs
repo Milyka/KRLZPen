@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
@@ -12,6 +13,17 @@ namespace KRLZPen.UI.Popovers;
 internal static class PopoverUi
 {
     public static readonly FontFamily FluentFont = new("Segoe UI Variable Text, Segoe UI");
+
+    private static readonly ConcurrentDictionary<double, ControlTemplate> CircleButtonTemplateCache = new();
+    private static readonly ConcurrentDictionary<double, ControlTemplate> SwatchTemplateCache = new();
+    private static readonly ConcurrentDictionary<double, ControlTemplate> RoundedButtonTemplateCache = new();
+
+    public static SolidColorBrush MakeFrozenBrush(Color color)
+    {
+        var b = new SolidColorBrush(color);
+        b.Freeze();
+        return b;
+    }
 
     // Live theme-aware Fluent tokens (automatically adapt to Dark / Light Frosted Glass + System Accent)
     public static Brush TextPrimary => FluentThemeManager.GetBrush("FluentTextPrimary", Brushes.White);
@@ -117,7 +129,7 @@ internal static class PopoverUi
         Action onClick,
         double diameter = 24)
     {
-        var fill = new SolidColorBrush(Color.FromRgb(color.Red, color.Green, color.Blue));
+        var fill = MakeFrozenBrush(Color.FromRgb(color.Red, color.Green, color.Blue));
 
         var innerCircle = new Ellipse
         {
@@ -265,7 +277,9 @@ internal static class PopoverUi
         double max,
         double value,
         Func<double, string> formatValue,
-        Action<double> onValueChanged)
+        Action<double> onValueChanged,
+        Action? onDragStarted = null,
+        Action? onDragCompleted = null)
     {
         var panel = new StackPanel { Margin = new Thickness(0, 4, 0, 2) };
 
@@ -303,6 +317,32 @@ internal static class PopoverUi
             Height = 20,
             VerticalAlignment = VerticalAlignment.Center
         };
+
+        bool isDragging = false;
+        slider.PreviewMouseLeftButtonDown += (_, _) =>
+        {
+            if (!isDragging)
+            {
+                isDragging = true;
+                onDragStarted?.Invoke();
+            }
+        };
+        slider.PreviewMouseLeftButtonUp += (_, _) =>
+        {
+            if (isDragging)
+            {
+                isDragging = false;
+                onDragCompleted?.Invoke();
+            }
+        };
+        slider.LostMouseCapture += (_, _) =>
+        {
+            if (isDragging)
+            {
+                isDragging = false;
+                onDragCompleted?.Invoke();
+            }
+        };
         slider.ValueChanged += (_, e) =>
         {
             valText.Text = formatValue(e.NewValue);
@@ -313,109 +353,115 @@ internal static class PopoverUi
         return panel;
     }
 
-    public static ControlTemplate BuildCircleButtonTemplate(double radius)
-    {
-        var border = new FrameworkElementFactory(typeof(Border));
-        border.Name = "Bd";
-        border.SetValue(Border.CornerRadiusProperty, new CornerRadius(radius));
-        border.SetBinding(Border.BackgroundProperty, new System.Windows.Data.Binding(nameof(Button.Background))
+    public static ControlTemplate BuildCircleButtonTemplate(double radius) =>
+        CircleButtonTemplateCache.GetOrAdd(Math.Round(radius, 2), static r =>
         {
-            RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
-        });
-        border.SetBinding(Border.BorderBrushProperty, new System.Windows.Data.Binding(nameof(Button.BorderBrush))
-        {
-            RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
-        });
-        border.SetBinding(Border.BorderThicknessProperty, new System.Windows.Data.Binding(nameof(Button.BorderThickness))
-        {
-            RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
-        });
+            var border = new FrameworkElementFactory(typeof(Border));
+            border.Name = "Bd";
+            border.SetValue(Border.CornerRadiusProperty, new CornerRadius(r));
+            border.SetBinding(Border.BackgroundProperty, new System.Windows.Data.Binding(nameof(Button.Background))
+            {
+                RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
+            });
+            border.SetBinding(Border.BorderBrushProperty, new System.Windows.Data.Binding(nameof(Button.BorderBrush))
+            {
+                RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
+            });
+            border.SetBinding(Border.BorderThicknessProperty, new System.Windows.Data.Binding(nameof(Button.BorderThickness))
+            {
+                RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
+            });
 
-        var presenter = new FrameworkElementFactory(typeof(ContentPresenter));
-        presenter.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
-        presenter.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
-        border.AppendChild(presenter);
+            var presenter = new FrameworkElementFactory(typeof(ContentPresenter));
+            presenter.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+            presenter.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+            border.AppendChild(presenter);
 
-        var template = new ControlTemplate(typeof(Button)) { VisualTree = border };
+            var template = new ControlTemplate(typeof(Button)) { VisualTree = border };
 
-        var hoverTrigger = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
-        hoverTrigger.Setters.Add(new Setter(Border.BackgroundProperty, SurfaceHover, "Bd"));
-        hoverTrigger.Setters.Add(new Setter(Border.BorderBrushProperty, AccentBorder, "Bd"));
-        template.Triggers.Add(hoverTrigger);
+            var hoverTrigger = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+            hoverTrigger.Setters.Add(new Setter(Border.BackgroundProperty, new DynamicResourceExtension("FluentControlHover"), "Bd"));
+            hoverTrigger.Setters.Add(new Setter(Border.BorderBrushProperty, new DynamicResourceExtension("FluentAccentBorder"), "Bd"));
+            template.Triggers.Add(hoverTrigger);
 
-        var pressTrigger = new Trigger { Property = Button.IsPressedProperty, Value = true };
-        pressTrigger.Setters.Add(new Setter(Border.BackgroundProperty, SurfacePressed, "Bd"));
-        template.Triggers.Add(pressTrigger);
+            var pressTrigger = new Trigger { Property = Button.IsPressedProperty, Value = true };
+            pressTrigger.Setters.Add(new Setter(Border.BackgroundProperty, new DynamicResourceExtension("FluentControlPressed"), "Bd"));
+            template.Triggers.Add(pressTrigger);
 
-        return template;
-    }
-
-    public static ControlTemplate BuildSwatchTemplate(double radius)
-    {
-        var border = new FrameworkElementFactory(typeof(Border));
-        border.Name = "Ring";
-        border.SetValue(Border.CornerRadiusProperty, new CornerRadius(radius));
-        border.SetBinding(Border.BorderBrushProperty, new System.Windows.Data.Binding(nameof(Button.BorderBrush))
-        {
-            RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
-        });
-        border.SetBinding(Border.BorderThicknessProperty, new System.Windows.Data.Binding(nameof(Button.BorderThickness))
-        {
-            RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
+            template.Seal();
+            return template;
         });
 
-        var presenter = new FrameworkElementFactory(typeof(ContentPresenter));
-        presenter.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
-        presenter.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
-        border.AppendChild(presenter);
+    public static ControlTemplate BuildSwatchTemplate(double radius) =>
+        SwatchTemplateCache.GetOrAdd(Math.Round(radius, 2), static r =>
+        {
+            var border = new FrameworkElementFactory(typeof(Border));
+            border.Name = "Ring";
+            border.SetValue(Border.CornerRadiusProperty, new CornerRadius(r));
+            border.SetBinding(Border.BorderBrushProperty, new System.Windows.Data.Binding(nameof(Button.BorderBrush))
+            {
+                RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
+            });
+            border.SetBinding(Border.BorderThicknessProperty, new System.Windows.Data.Binding(nameof(Button.BorderThickness))
+            {
+                RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
+            });
 
-        var template = new ControlTemplate(typeof(Button)) { VisualTree = border };
-        var hoverTrigger = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
-        hoverTrigger.Setters.Add(new Setter(Border.BorderBrushProperty, Accent, "Ring"));
-        template.Triggers.Add(hoverTrigger);
+            var presenter = new FrameworkElementFactory(typeof(ContentPresenter));
+            presenter.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+            presenter.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+            border.AppendChild(presenter);
 
-        return template;
-    }
+            var template = new ControlTemplate(typeof(Button)) { VisualTree = border };
+            var hoverTrigger = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+            hoverTrigger.Setters.Add(new Setter(Border.BorderBrushProperty, new DynamicResourceExtension("FluentAccent"), "Ring"));
+            template.Triggers.Add(hoverTrigger);
 
-    public static ControlTemplate BuildRoundedButtonTemplate(double radius)
-    {
-        var border = new FrameworkElementFactory(typeof(Border));
-        border.Name = "Bd";
-        border.SetValue(Border.CornerRadiusProperty, new CornerRadius(radius));
-        border.SetBinding(Border.BackgroundProperty, new System.Windows.Data.Binding(nameof(Button.Background))
-        {
-            RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
-        });
-        border.SetBinding(Border.BorderBrushProperty, new System.Windows.Data.Binding(nameof(Button.BorderBrush))
-        {
-            RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
-        });
-        border.SetBinding(Border.BorderThicknessProperty, new System.Windows.Data.Binding(nameof(Button.BorderThickness))
-        {
-            RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
-        });
-        border.SetBinding(Border.PaddingProperty, new System.Windows.Data.Binding(nameof(Button.Padding))
-        {
-            RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
+            template.Seal();
+            return template;
         });
 
-        var presenter = new FrameworkElementFactory(typeof(ContentPresenter));
-        presenter.SetBinding(FrameworkElement.HorizontalAlignmentProperty, new System.Windows.Data.Binding(nameof(Button.HorizontalContentAlignment))
+    public static ControlTemplate BuildRoundedButtonTemplate(double radius) =>
+        RoundedButtonTemplateCache.GetOrAdd(Math.Round(radius, 2), static r =>
         {
-            RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
+            var border = new FrameworkElementFactory(typeof(Border));
+            border.Name = "Bd";
+            border.SetValue(Border.CornerRadiusProperty, new CornerRadius(r));
+            border.SetBinding(Border.BackgroundProperty, new System.Windows.Data.Binding(nameof(Button.Background))
+            {
+                RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
+            });
+            border.SetBinding(Border.BorderBrushProperty, new System.Windows.Data.Binding(nameof(Button.BorderBrush))
+            {
+                RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
+            });
+            border.SetBinding(Border.BorderThicknessProperty, new System.Windows.Data.Binding(nameof(Button.BorderThickness))
+            {
+                RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
+            });
+            border.SetBinding(Border.PaddingProperty, new System.Windows.Data.Binding(nameof(Button.Padding))
+            {
+                RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
+            });
+
+            var presenter = new FrameworkElementFactory(typeof(ContentPresenter));
+            presenter.SetBinding(FrameworkElement.HorizontalAlignmentProperty, new System.Windows.Data.Binding(nameof(Button.HorizontalContentAlignment))
+            {
+                RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
+            });
+            presenter.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+            border.AppendChild(presenter);
+
+            var template = new ControlTemplate(typeof(Button)) { VisualTree = border };
+            var hoverTrigger = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+            hoverTrigger.Setters.Add(new Setter(Border.BackgroundProperty, new DynamicResourceExtension("FluentControlHover"), "Bd"));
+            template.Triggers.Add(hoverTrigger);
+
+            var pressTrigger = new Trigger { Property = Button.IsPressedProperty, Value = true };
+            pressTrigger.Setters.Add(new Setter(Border.BackgroundProperty, new DynamicResourceExtension("FluentControlPressed"), "Bd"));
+            template.Triggers.Add(pressTrigger);
+
+            template.Seal();
+            return template;
         });
-        presenter.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
-        border.AppendChild(presenter);
-
-        var template = new ControlTemplate(typeof(Button)) { VisualTree = border };
-        var hoverTrigger = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
-        hoverTrigger.Setters.Add(new Setter(Border.BackgroundProperty, SurfaceHover, "Bd"));
-        template.Triggers.Add(hoverTrigger);
-
-        var pressTrigger = new Trigger { Property = Button.IsPressedProperty, Value = true };
-        pressTrigger.Setters.Add(new Setter(Border.BackgroundProperty, SurfacePressed, "Bd"));
-        template.Triggers.Add(pressTrigger);
-
-        return template;
-    }
 }

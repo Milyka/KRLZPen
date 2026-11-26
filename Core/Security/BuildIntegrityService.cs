@@ -38,6 +38,15 @@ public static class BuildIntegrityService
 
     public static BuildIntegrityReport Current => CachedReport.Value;
 
+    /// <summary>
+    /// Precomputes the binary SHA-256 hash on a background thread at app startup so
+    /// opening Settings -> About or Ctrl+Shift+Alt+K has zero UI-thread hitch.
+    /// </summary>
+    public static void WarmUpAsync()
+    {
+        _ = Task.Run(() => _ = CachedReport.Value);
+    }
+
     public static string ComputeIdentityFingerprint(string product, string company, string copyright, string repositoryUrl)
     {
         string canonical = $"{product}|{company}|{copyright}|{repositoryUrl}";

@@ -6,6 +6,7 @@ using KRLZPen.Core.Layers;
 using KRLZPen.Core.Localization;
 using KRLZPen.Core.Models;
 using KRLZPen.Core.Persistence;
+using KRLZPen.Core.Security;
 using KRLZPen.UI;
 
 namespace KRLZPen;
@@ -27,6 +28,7 @@ public partial class App : Application
     protected override void OnStartup(StartupEventArgs e)
     {
         WireGlobalExceptionHandlers();
+        BuildIntegrityService.WarmUpAsync();
         base.OnStartup(e);
 
         _state = new AppState();
@@ -187,6 +189,8 @@ public partial class App : Application
                     SelectToolAndActivate(ToolType.Rectangle);
                 else if (_state.IsDrawMode && _state.ActiveTool == ToolType.Rectangle)
                     SelectToolAndActivate(ToolType.Ellipse);
+                else if (_state.IsDrawMode && _state.ActiveTool == ToolType.Ellipse)
+                    SelectToolAndActivate(ToolType.Arrow);
                 else
                     SelectToolAndActivate(_state.LastShapeTool);
                 break;

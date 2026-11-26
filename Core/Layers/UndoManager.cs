@@ -6,6 +6,7 @@ public interface ICanvasCommand
 {
     void Execute();
     void Undo();
+    void CollectReferencedItems(HashSet<CanvasItem> collector) { }
 }
 
 public sealed class AddItemCommand : ICanvasCommand
@@ -29,6 +30,8 @@ public sealed class AddItemCommand : ICanvasCommand
     {
         _layer.Items.Remove(_item);
     }
+
+    public void CollectReferencedItems(HashSet<CanvasItem> collector) => collector.Add(_item);
 }
 
 public sealed class RemoveItemCommand : ICanvasCommand
@@ -57,6 +60,8 @@ public sealed class RemoveItemCommand : ICanvasCommand
         else if (!_layer.Items.Contains(_item))
             _layer.Items.Add(_item);
     }
+
+    public void CollectReferencedItems(HashSet<CanvasItem> collector) => collector.Add(_item);
 }
 
 public sealed class ModifyItemCommand : ICanvasCommand
@@ -74,6 +79,7 @@ public sealed class ModifyItemCommand : ICanvasCommand
 
     public void Execute() => _item.RestoreSnapshot(_afterSnapshot);
     public void Undo() => _item.RestoreSnapshot(_beforeSnapshot);
+    public void CollectReferencedItems(HashSet<CanvasItem> collector) => collector.Add(_item);
 }
 
 public sealed class ReplaceSingleItemCommand : ICanvasCommand
@@ -106,6 +112,12 @@ public sealed class ReplaceSingleItemCommand : ICanvasCommand
         else if (!_layer.Items.Contains(_originalItem))
             _layer.Items.Add(_originalItem);
     }
+
+    public void CollectReferencedItems(HashSet<CanvasItem> collector)
+    {
+        collector.Add(_originalItem);
+        collector.Add(_replacementItem);
+    }
 }
 
 public sealed class ReplaceLayerItemsCommand : ICanvasCommand
@@ -132,6 +144,12 @@ public sealed class ReplaceLayerItemsCommand : ICanvasCommand
         _layer.Items.Clear();
         _layer.Items.AddRange(_before);
     }
+
+    public void CollectReferencedItems(HashSet<CanvasItem> collector)
+    {
+        foreach (var item in _before) collector.Add(item);
+        foreach (var item in _after) collector.Add(item);
+    }
 }
 
 public sealed class ClearLayerCommand : ICanvasCommand
@@ -152,13 +170,98 @@ public sealed class ClearLayerCommand : ICanvasCommand
         _layer.Items.Clear();
         _layer.Items.AddRange(_previousItems);
     }
+
+    public void CollectReferencedItems(HashSet<CanvasItem> collector)
+    {
+        foreach (var item in _previousItems) collector.Add(item);
+    }
+}
+
+/// <summary>
+/// Groups multiple atomic commands (e.g. Clear All Layers) into a single Undo/Redo step.
+/// </summary>
+public sealed class CompositeCommand : ICanvasCommand
+{
+    private readonly IReadOnlyList<ICanvasCommand> _commands;
+
+    public CompositeCommand(IReadOnlyList<ICanvasCommand> commands)
+    {
+        _commands = commands;
+    }
+
+    public void Execute()
+    {
+        for (int i = 0; i < _commands.Count; i++)
+            _commands[i].Execute();
+    }
+
+    public void Undo()
+    {
+        for (int i = _commands.Count - 1; i >= 0; i--)
+            _commands[i].Undo();
+    }
+
+    public void CollectReferencedItems(HashSet<CanvasItem> collector)
+    {
+        foreach (var cmd in _commands)
+            cmd.CollectReferencedItems(collector);
+    }
+}
+
+/// <summary>
+/// Undoable layer removal so pressing Ctrl+Z restores the deleted layer and keeps prior history consistent.
+/// Orphaned items are disposed safely when evicted from Undo history.
+/// </summary>
+public sealed class RemoveLayerCommand : ICanvasCommand
+{
+    private readonly LayerContext _context;
+    private readonly LayerData _layer;
+    private readonly int _index;
+    private readonly int _previousActiveIndex;
+
+    public RemoveLayerCommand(LayerContext context, LayerData layer, int index)
+    {
+        _context = context;
+        _layer = layer;
+        _index = index;
+        _previousActiveIndex = context.ActiveLayerIndex;
+    }
+
+    public void Execute()
+    {
+        _context.Layers.Remove(_layer);
+        if (_context.Layers.Count == 0)
+            _context.Layers.Add(new LayerData("Layer 1", _context.Undo));
+        _context.ActiveLayerIndex = Math.Clamp(_context.ActiveLayerIndex, 0, _context.Layers.Count - 1);
+    }
+
+    public void Undo()
+    {
+        if (!_context.Layers.Contains(_layer))
+        {
+            int insertAt = Math.Clamp(_index, 0, _context.Layers.Count);
+            _context.Layers.Insert(insertAt, _layer);
+        }
+        _context.ActiveLayerIndex = Math.Clamp(_previousActiveIndex, 0, _context.Layers.Count - 1);
+    }
+
+    public void CollectReferencedItems(HashSet<CanvasItem> collector)
+    {
+        foreach (var item in _layer.Items) collector.Add(item);
+    }
 }
 
 public sealed class UndoManager
 {
     private readonly Stack<ICanvasCommand> _undoStack = new();
     private readonly Stack<ICanvasCommand> _redoStack = new();
+    private readonly Func<IEnumerable<CanvasItem>>? _liveItemsProvider;
     private const int MaxHistory = 150;
+
+    public UndoManager(Func<IEnumerable<CanvasItem>>? liveItemsProvider = null)
+    {
+        _liveItemsProvider = liveItemsProvider;
+    }
 
     public bool CanUndo => _undoStack.Count > 0;
     public bool CanRedo => _redoStack.Count > 0;
@@ -172,7 +275,13 @@ public sealed class UndoManager
     public void PushExecuted(ICanvasCommand command)
     {
         _undoStack.Push(command);
-        _redoStack.Clear();
+
+        List<ICanvasCommand>? discarded = null;
+        if (_redoStack.Count > 0)
+        {
+            discarded = [.. _redoStack];
+            _redoStack.Clear();
+        }
 
         if (_undoStack.Count > MaxHistory)
         {
@@ -180,7 +289,14 @@ public sealed class UndoManager
             _undoStack.Clear();
             for (int i = MaxHistory - 1; i >= 0; i--)
                 _undoStack.Push(trimmed[i]);
+
+            discarded ??= [];
+            for (int i = MaxHistory; i < trimmed.Length; i++)
+                discarded.Add(trimmed[i]);
         }
+
+        if (discarded is not null && discarded.Count > 0)
+            DisposeUnreferencedItems(discarded);
     }
 
     public bool Undo()
@@ -207,7 +323,42 @@ public sealed class UndoManager
 
     public void Clear()
     {
+        List<ICanvasCommand>? discarded = null;
+        if (_undoStack.Count > 0 || _redoStack.Count > 0)
+        {
+            discarded = [.. _undoStack, .. _redoStack];
+        }
         _undoStack.Clear();
         _redoStack.Clear();
+        if (discarded is not null)
+            DisposeUnreferencedItems(discarded);
+    }
+
+    private void DisposeUnreferencedItems(List<ICanvasCommand> discardedCommands)
+    {
+        var candidates = new HashSet<CanvasItem>(ReferenceEqualityComparer.Instance);
+        foreach (var cmd in discardedCommands)
+            cmd.CollectReferencedItems(candidates);
+
+        if (candidates.Count == 0)
+            return;
+
+        // Exclude anything still live on any layer or still referenced in active undo/redo history
+        var stillReferenced = new HashSet<CanvasItem>(ReferenceEqualityComparer.Instance);
+        if (_liveItemsProvider is not null)
+        {
+            foreach (var live in _liveItemsProvider())
+                stillReferenced.Add(live);
+        }
+        foreach (var cmd in _undoStack)
+            cmd.CollectReferencedItems(stillReferenced);
+        foreach (var cmd in _redoStack)
+            cmd.CollectReferencedItems(stillReferenced);
+
+        foreach (var item in candidates)
+        {
+            if (!stillReferenced.Contains(item))
+                item.Dispose();
+        }
     }
 }

@@ -18,6 +18,7 @@ public partial class PopoverWindow : Window
 {
     private readonly AppState _state;
     private IntPtr _hwnd;
+    private HwndSource? _hwndSource;
     private FrameworkElement? _lastAnchor;
     private bool _lastDockVertical;
     private bool _openedOnRightSide = true;
@@ -35,6 +36,7 @@ public partial class PopoverWindow : Window
         InitializeComponent();
 
         SourceInitialized += OnSourceInitialized;
+        Closed += OnWindowClosed;
         SizeChanged += (_, _) =>
         {
             if (IsVisible && !_isClosingAnimated && _lastAnchor is not null)
@@ -53,12 +55,20 @@ public partial class PopoverWindow : Window
     private void OnSourceInitialized(object? sender, EventArgs e)
     {
         _hwnd = new WindowInteropHelper(this).Handle;
-        var source = HwndSource.FromHwnd(_hwnd);
-        source?.AddHook(WndProc);
+        _hwndSource = HwndSource.FromHwnd(_hwnd);
+        _hwndSource?.AddHook(WndProc);
 
-        NativeMethods.ApplyToolWindowStyle(_hwnd, noActivate: true, clickThrough: false);
+        // Keep WS_EX_NOACTIVATE off so clicking a TextBox/ComboBox inside a popover can activate for typing;
+        // WndProc's WM_MOUSEACTIVATE returning MA_NOACTIVATE keeps all non-TextBox clicks non-focus-stealing.
+        NativeMethods.ApplyToolWindowStyle(_hwnd, noActivate: false, clickThrough: false);
         FluentBackdropHelper.Apply(this, !_state.IsLightTheme);
         ApplyObsStealth();
+    }
+
+    private void OnWindowClosed(object? sender, EventArgs e)
+    {
+        _hwndSource?.RemoveHook(WndProc);
+        _hwndSource = null;
     }
 
     public void RefreshThemeBackdrop()
@@ -72,7 +82,10 @@ public partial class PopoverWindow : Window
         if (msg == NativeMethods.WM_MOUSEACTIVATE)
         {
             if (IsMouseOverTextBox())
-                return IntPtr.Zero;
+            {
+                handled = true;
+                return new IntPtr(1); // MA_ACTIVATE
+            }
 
             handled = true;
             return new IntPtr(NativeMethods.MA_NOACTIVATE);

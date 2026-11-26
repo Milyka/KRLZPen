@@ -37,6 +37,8 @@ public partial class OverlayWindow : Window
     private double _lastFrameTime;
     private double _lastLiveRedactTime;
     private readonly HashSet<Guid> _liveRedactInFlight = [];
+    private readonly HashSet<Guid> _redactReprocessInFlight = [];
+    private readonly HashSet<Guid> _redactReprocessDirty = [];
 
     // Active drawing state
     private bool _isPointerDown;
@@ -310,12 +312,7 @@ public partial class OverlayWindow : Window
         SkiaCanvas.InvalidateVisual();
     }
 
-    public void BeginLiveStyleAdjustment()
-    {
-        _liveSliderBeforeSnapshot = _selectedItem?.CaptureSnapshot();
-    }
-
-    public void ApplyLiveStylePreviewToSelection()
+    public void ApplyLiveColorPreviewToSelection(SKColor newColor, ColorSlot slot)
     {
         if (_textEditorBox is not null)
             SyncInlineEditorStyle();
@@ -323,8 +320,42 @@ public partial class OverlayWindow : Window
         if (_selectedItem is null)
             return;
 
-        ApplyCurrentStyleFieldsTo(_selectedItem);
+        if (slot == ColorSlot.Primary)
+            _selectedItem.Color = newColor;
+        else
+            _selectedItem.FillColor = newColor;
+
         SkiaCanvas.InvalidateVisual();
+    }
+
+    public void BeginLiveStyleAdjustment()
+    {
+        _liveSliderBeforeSnapshot = _selectedItem?.CaptureSnapshot();
+    }
+
+    public void ApplyLiveStylePreviewToSelection(bool asyncRedact = false)
+    {
+        if (_textEditorBox is not null)
+            SyncInlineEditorStyle();
+
+        if (_selectedItem is null)
+            return;
+
+        ApplyCurrentStyleFieldsTo(_selectedItem, asyncRedact);
+        SkiaCanvas.InvalidateVisual();
+    }
+
+    public void ApplyLiveTextStylePreviewToSelectionAndEditor()
+    {
+        if (_textEditorBox is not null)
+            SyncInlineEditorStyle();
+
+        if (_selectedItem is TextCalloutItem text)
+        {
+            ApplyStateTextFormattingTo(text);
+            UpdateSelectionContextBarPosition();
+            SkiaCanvas.InvalidateVisual();
+        }
     }
 
     public void CommitLiveStyleAdjustment()
@@ -347,7 +378,7 @@ public partial class OverlayWindow : Window
             return;
 
         var before = _selectedItem.CaptureSnapshot();
-        ApplyCurrentStyleFieldsTo(_selectedItem);
+        ApplyCurrentStyleFieldsTo(_selectedItem, asyncRedact: false);
         var after = _selectedItem.CaptureSnapshot();
 
         _layerManager.ActiveContext.Undo.PushExecuted(new ModifyItemCommand(_selectedItem, before, after));
@@ -355,7 +386,7 @@ public partial class OverlayWindow : Window
         SkiaCanvas.InvalidateVisual();
     }
 
-    private void ApplyCurrentStyleFieldsTo(CanvasItem item)
+    private void ApplyCurrentStyleFieldsTo(CanvasItem item, bool asyncRedact = false)
     {
         item.Opacity = _state.EffectiveAlpha;
         switch (item)
@@ -412,7 +443,10 @@ public partial class OverlayWindow : Window
                 redact.SolidOverlay = _state.RedactSolidOverlay;
                 redact.IsLiveCapture = _state.RedactLiveCapture;
                 redact.FreehandEffect = _state.RedactFreehandEffect;
-                ReprocessRedactBitmap(redact);
+                if (asyncRedact)
+                    ScheduleLiveRedactReprocess(redact);
+                else
+                    ReprocessRedactBitmap(redact);
                 UpdateCaptureExclusionAffinity();
                 UpdateAnimationLoopState();
                 break;
@@ -1647,18 +1681,123 @@ public partial class OverlayWindow : Window
         }
     }
 
+    private bool IsItemInAnyLayer(CanvasItem target)
+    {
+        foreach (var layer in _layerManager.Layers)
+        {
+            if (layer.Items.Contains(target))
+                return true;
+        }
+        return false;
+    }
+
     /// <summary>
-    /// Captures the underlying desktop region and offloads heavy Pixelate/Gaussian blur processing
-    /// to a background worker thread with double-buffered swap back on the UI thread (keeps 60 FPS smooth).
+    /// Offloads heavy Gaussian blur / Pixelate reprocessing onto a background worker during live
+    /// slider drags (e.g. Redact Strength) with dirty-flag coalescing so the UI thread stays smooth.
+    /// </summary>
+    private void ScheduleLiveRedactReprocess(BlurRedactItem redact)
+    {
+        if (redact.IsDisposed)
+            return;
+
+        if (redact.Mode == RedactMode.SolidBar)
+        {
+            redact.RedactedBitmap = null;
+            return;
+        }
+
+        if (redact.RawCaptureBitmap is null)
+        {
+            PopulateBlurRedactBitmap(redact);
+            return;
+        }
+
+        if (!_redactReprocessInFlight.Add(redact.Id))
+        {
+            _redactReprocessDirty.Add(redact.Id);
+            return;
+        }
+
+        SKBitmap? rawCopy = null;
+        try
+        {
+            rawCopy = redact.RawCaptureBitmap.Copy();
+            if (rawCopy is null)
+            {
+                _redactReprocessInFlight.Remove(redact.Id);
+                return;
+            }
+
+            var mode = redact.Mode;
+            var freehandEffect = redact.FreehandEffect;
+            float strength = redact.Strength;
+
+            _ = Task.Run(() =>
+            {
+                SKBitmap? processed = null;
+                try
+                {
+                    processed = ScreenCaptureService.CreateProcessedRedactBitmap(rawCopy, mode, freehandEffect, strength);
+                }
+                catch
+                {
+                    processed?.Dispose();
+                    processed = null;
+                }
+                finally
+                {
+                    rawCopy.Dispose();
+                }
+
+                Dispatcher.BeginInvoke(() =>
+                {
+                    _redactReprocessInFlight.Remove(redact.Id);
+                    bool rerun = _redactReprocessDirty.Remove(redact.Id);
+
+                    if (IsLoaded &&
+                        !redact.IsDisposed &&
+                        redact.Mode != RedactMode.SolidBar &&
+                        IsItemInAnyLayer(redact) &&
+                        processed is not null)
+                    {
+                        redact.RedactedBitmap = processed;
+                        SkiaCanvas.InvalidateVisual();
+                    }
+                    else
+                    {
+                        processed?.Dispose();
+                    }
+
+                    if (rerun && IsLoaded && !redact.IsDisposed && redact.Mode != RedactMode.SolidBar && IsItemInAnyLayer(redact))
+                        ScheduleLiveRedactReprocess(redact);
+                });
+            });
+        }
+        catch (Exception ex)
+        {
+            rawCopy?.Dispose();
+            _redactReprocessInFlight.Remove(redact.Id);
+            CrashLogger.LogException("ScheduleLiveRedactReprocess", ex);
+        }
+    }
+
+    /// <summary>
+    /// Captures the underlying desktop region synchronously on the UI thread (while WDA_EXCLUDEFROMCAPTURE
+    /// is guaranteed active) and offloads heavy Pixelate/Gaussian blur processing to a background worker
+    /// thread with guarded swap back on the UI thread so deleted/disposed/frozen items are never touched.
     /// </summary>
     private void ScheduleLiveRedactRefresh(BlurRedactItem redact)
     {
         if (PresentationSource.FromVisual(this) is null || _hwnd == IntPtr.Zero)
             return;
 
+        if (redact.IsDisposed || !redact.IsLiveCapture || redact.Mode == RedactMode.SolidBar)
+            return;
+
         if (!_liveRedactInFlight.Add(redact.Id))
             return;
 
+        SKBitmap? raw = null;
         try
         {
             var r = redact.Rect.Standardized;
@@ -1669,24 +1808,29 @@ public partial class OverlayWindow : Window
             int pw = Math.Max(4, (int)Math.Round(brPhys.X - tlPhys.X));
             int ph = Math.Max(4, (int)Math.Round(brPhys.Y - tlPhys.Y));
 
+            // Capture on the UI thread while WDA_EXCLUDEFROMCAPTURE is guaranteed active
+            raw = ScreenCaptureService.CaptureDesktopRegion(px, py, pw, ph);
+            if (raw is null)
+            {
+                _liveRedactInFlight.Remove(redact.Id);
+                return;
+            }
+
             var mode = redact.Mode;
             var freehandEffect = redact.FreehandEffect;
             float strength = redact.Strength;
+            var capturedRaw = raw;
+            raw = null; // Ownership transferred to background task
 
             _ = Task.Run(() =>
             {
-                SKBitmap? raw = null;
                 SKBitmap? processed = null;
                 try
                 {
-                    raw = ScreenCaptureService.CaptureDesktopRegion(px, py, pw, ph);
-                    if (raw is not null)
-                        processed = ScreenCaptureService.CreateProcessedRedactBitmap(raw, mode, freehandEffect, strength);
+                    processed = ScreenCaptureService.CreateProcessedRedactBitmap(capturedRaw, mode, freehandEffect, strength);
                 }
                 catch
                 {
-                    raw?.Dispose();
-                    raw = null;
                     processed?.Dispose();
                     processed = null;
                 }
@@ -1694,29 +1838,27 @@ public partial class OverlayWindow : Window
                 Dispatcher.BeginInvoke(() =>
                 {
                     _liveRedactInFlight.Remove(redact.Id);
-                    if (!IsLoaded)
+                    if (!IsLoaded ||
+                        redact.IsDisposed ||
+                        !redact.IsLiveCapture ||
+                        redact.Mode == RedactMode.SolidBar ||
+                        !IsItemInAnyLayer(redact) ||
+                        processed is null)
                     {
-                        raw?.Dispose();
+                        capturedRaw.Dispose();
                         processed?.Dispose();
                         return;
                     }
 
-                    if (raw is not null && processed is not null && redact.Mode != RedactMode.SolidBar)
-                    {
-                        redact.RawCaptureBitmap = raw;
-                        redact.RedactedBitmap = processed;
-                        SkiaCanvas.InvalidateVisual();
-                    }
-                    else
-                    {
-                        raw?.Dispose();
-                        processed?.Dispose();
-                    }
+                    redact.RawCaptureBitmap = capturedRaw;
+                    redact.RedactedBitmap = processed;
+                    SkiaCanvas.InvalidateVisual();
                 });
             });
         }
         catch (Exception ex)
         {
+            raw?.Dispose();
             _liveRedactInFlight.Remove(redact.Id);
             CrashLogger.LogException("ScheduleLiveRedactRefresh", ex);
         }

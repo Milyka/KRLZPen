@@ -22,19 +22,28 @@ public sealed class MarksPopoverView : StackPanel
     private readonly Action<ToolType> _onSelectTool;
     private readonly Action _onLiveStyleChanged;
     private readonly Action _onRefreshSelf;
+    private readonly Action? _onBeginSliderDrag;
+    private readonly Action? _onLiveSliderPreview;
+    private readonly Action? _onCommitSliderDrag;
 
     public MarksPopoverView(
         AppState state,
         LayerManager layerManager,
         Action<ToolType> onSelectTool,
         Action onLiveStyleChanged,
-        Action onRefreshSelf)
+        Action onRefreshSelf,
+        Action? onBeginSliderDrag = null,
+        Action? onLiveSliderPreview = null,
+        Action? onCommitSliderDrag = null)
     {
         _state = state;
         _layerManager = layerManager;
         _onSelectTool = onSelectTool;
         _onLiveStyleChanged = onLiveStyleChanged;
         _onRefreshSelf = onRefreshSelf;
+        _onBeginSliderDrag = onBeginSliderDrag;
+        _onLiveSliderPreview = onLiveSliderPreview;
+        _onCommitSliderDrag = onCommitSliderDrag;
 
         Width = 316;
 
@@ -346,8 +355,11 @@ public sealed class MarksPopoverView : StackPanel
             v =>
             {
                 _state.StampDefaultTiltDegrees = (float)Math.Round(v);
-                _onLiveStyleChanged();
-            }));
+                if (_onLiveSliderPreview is not null) _onLiveSliderPreview();
+                else _onLiveStyleChanged();
+            },
+            onDragStarted: () => _onBeginSliderDrag?.Invoke(),
+            onDragCompleted: () => _onCommitSliderDrag?.Invoke()));
 
         styleStack.Children.Add(BuildScalePresetRow(_state.StampScale, sc =>
         {
@@ -569,8 +581,11 @@ public sealed class MarksPopoverView : StackPanel
                 v =>
                 {
                     _state.RedactStrength = (float)Math.Round(v);
-                    _onLiveStyleChanged();
-                }));
+                    if (_onLiveSliderPreview is not null) _onLiveSliderPreview();
+                    else _onLiveStyleChanged();
+                },
+                onDragStarted: () => _onBeginSliderDrag?.Invoke(),
+                onDragCompleted: () => _onCommitSliderDrag?.Invoke()));
         }
 
         if (_state.RedactShape == RedactShapeKind.RoundedRectangle)
@@ -584,8 +599,11 @@ public sealed class MarksPopoverView : StackPanel
                 v =>
                 {
                     _state.RedactCornerRadius = (float)Math.Round(v);
-                    _onLiveStyleChanged();
-                }));
+                    if (_onLiveSliderPreview is not null) _onLiveSliderPreview();
+                    else _onLiveStyleChanged();
+                },
+                onDragStarted: () => _onBeginSliderDrag?.Invoke(),
+                onDragCompleted: () => _onCommitSliderDrag?.Invoke()));
         }
 
         // Frame Border toggle (Seamless vs Hairline)

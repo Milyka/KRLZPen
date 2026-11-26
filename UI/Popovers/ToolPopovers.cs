@@ -60,7 +60,8 @@ public static class ToolPopovers
                 4.0,
                 state.HoldToSnapSeconds,
                 v => $"{v:0.0}s",
-                v => state.HoldToSnapSeconds = (float)Math.Round(v, 1)));
+                v => state.HoldToSnapSeconds = (float)Math.Round(v, 1),
+                onDragCompleted: onRefreshSelf));
         }
 
         return PopoverUi.MakeSectionCard(stack, new Thickness(0, 6, 0, 0), new Thickness(9, 7, 9, 7));
@@ -270,6 +271,12 @@ public static class ToolPopovers
             MaxHeight = 240,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             Content = listPanel
+        };
+        scroll.ScrollChanged += (_, e) => state.FormsScrollOffset = e.VerticalOffset;
+        scroll.Loaded += (_, _) =>
+        {
+            if (state.FormsScrollOffset > 0)
+                scroll.ScrollToVerticalOffset(state.FormsScrollOffset);
         };
         root.Children.Add(scroll);
 

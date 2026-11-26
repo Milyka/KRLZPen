@@ -30,7 +30,7 @@ public sealed class LayerContext
     private int _nextLayerSeq = 2;
 
     public IntPtr WindowHandle { get; }
-    public UndoManager Undo { get; } = new();
+    public UndoManager Undo { get; }
     public List<LayerData> Layers { get; } = [];
     public int ActiveLayerIndex { get; set; }
     public int NextStepNumber { get; set; } = 1;
@@ -38,7 +38,17 @@ public sealed class LayerContext
     public LayerContext(IntPtr windowHandle)
     {
         WindowHandle = windowHandle;
+        Undo = new UndoManager(EnumerateAllLiveItems);
         Layers.Add(new LayerData("Layer 1", Undo));
+    }
+
+    private IEnumerable<CanvasItem> EnumerateAllLiveItems()
+    {
+        foreach (var layer in Layers)
+        {
+            foreach (var item in layer.Items)
+                yield return item;
+        }
     }
 
     public LayerData ActiveLayer
@@ -246,8 +256,8 @@ public sealed class LayerManager : IDisposable
             return;
         }
 
-        ctx.Layers.RemoveAt(index);
-        ctx.ActiveLayerIndex = Math.Clamp(ctx.ActiveLayerIndex, 0, ctx.Layers.Count - 1);
+        var target = ctx.Layers[index];
+        ctx.Undo.ExecuteAndPush(new RemoveLayerCommand(ctx, target, index));
         SyncStateFromActiveLayer();
         ActiveLayerChanged?.Invoke();
     }
@@ -281,19 +291,21 @@ public sealed class LayerManager : IDisposable
     public void ClearAllLayers()
     {
         var ctx = ActiveContext;
-        bool any = false;
+        var commands = new List<ICanvasCommand>();
         foreach (var layer in ctx.Layers)
         {
             if (layer.IsLocked || layer.Items.Count == 0)
                 continue;
-            ctx.Undo.ExecuteAndPush(new ClearLayerCommand(layer));
-            any = true;
+            commands.Add(new ClearLayerCommand(layer));
         }
-        if (any)
-        {
-            SyncStateFromActiveLayer();
-            ActiveLayerChanged?.Invoke();
-        }
+
+        if (commands.Count == 0)
+            return;
+
+        ICanvasCommand batch = commands.Count == 1 ? commands[0] : new CompositeCommand(commands);
+        ctx.Undo.ExecuteAndPush(batch);
+        SyncStateFromActiveLayer();
+        ActiveLayerChanged?.Invoke();
     }
 
     public bool Undo()

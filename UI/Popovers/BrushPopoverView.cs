@@ -117,8 +117,8 @@ public sealed class BrushPopoverView : StackPanel
                 {
                     state.BrushNibAngleDegrees = (float)Math.Round(v);
                     RefreshLivePreview(currentBrush);
-                    onSettingChanged?.Invoke();
-                }));
+                },
+                onDragCompleted: () => onSettingChanged?.Invoke()));
         }
 
         if (currentBrush is BrushKind.Airbrush or BrushKind.WatercolorBrush)
@@ -133,8 +133,8 @@ public sealed class BrushPopoverView : StackPanel
                 {
                     state.BrushSoftness = (float)(v / 100.0);
                     RefreshLivePreview(currentBrush);
-                    onSettingChanged?.Invoke();
-                }));
+                },
+                onDragCompleted: () => onSettingChanged?.Invoke()));
         }
 
         if (currentBrush is BrushKind.OilBrush or BrushKind.Crayon)
@@ -149,8 +149,8 @@ public sealed class BrushPopoverView : StackPanel
                 {
                     state.BrushTexture = (float)(v / 100.0);
                     RefreshLivePreview(currentBrush);
-                    onSettingChanged?.Invoke();
-                }));
+                },
+                onDragCompleted: () => onSettingChanged?.Invoke()));
         }
 
         if (currentBrush is BrushKind.Airbrush or BrushKind.OilBrush or BrushKind.Marker or BrushKind.WatercolorBrush)
@@ -165,8 +165,8 @@ public sealed class BrushPopoverView : StackPanel
                 {
                     state.PaintBrushFlow = (float)(v / 100.0);
                     RefreshLivePreview(currentBrush);
-                    onSettingChanged?.Invoke();
-                }));
+                },
+                onDragCompleted: () => onSettingChanged?.Invoke()));
         }
 
         optsStack.Children.Add(PopoverUi.CreateLabeledSlider(
@@ -175,11 +175,8 @@ public sealed class BrushPopoverView : StackPanel
             100,
             state.PaintBrushProfile.Smoothing * 100.0,
             v => $"{(int)Math.Round(v)}%",
-            v =>
-            {
-                state.PaintBrushProfile.Smoothing = (float)(v / 100.0);
-                onSettingChanged?.Invoke();
-            }));
+            v => state.PaintBrushProfile.Smoothing = (float)(v / 100.0),
+            onDragCompleted: () => onSettingChanged?.Invoke()));
 
         Children.Add(PopoverUi.MakeSectionCard(optsStack, new Thickness(0, 6, 0, 0), new Thickness(9, 7, 9, 7)));
     }

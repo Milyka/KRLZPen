@@ -599,14 +599,25 @@ public partial class ToolbarWindow : Window
                 _overlayWindow.ApplyStyleChangesToSelection();
                 OpenPopover("color", anchor, isInPlaceRefresh: true);
             },
-            () => _overlayWindow.ApplyStyleChangesToSelection(),
+            () => _overlayWindow.ApplyLiveStylePreviewToSelection(),
             () =>
             {
                 _popover.HidePopover(immediate: true);
                 _state.ActiveTool = ToolType.Eyedropper;
                 _state.IsDrawMode = true;
             },
-            () => OpenPopover("color", anchor, isInPlaceRefresh: true)),
+            () => OpenPopover("color", anchor, isInPlaceRefresh: true),
+            onBeginLiveDrag: () => _overlayWindow.BeginLiveStyleAdjustment(),
+            onLiveColorPreview: col =>
+            {
+                _overlayWindow.ApplyLiveColorPreviewToSelection(col, _state.ActiveColorSlot);
+                RefreshVisualStates();
+            },
+            onCommitLiveDrag: () =>
+            {
+                _overlayWindow.CommitLiveStyleAdjustment();
+                RefreshVisualStates();
+            }),
 
         "pencil" => new PencilPopoverView(
             _state,
@@ -669,12 +680,22 @@ public partial class ToolbarWindow : Window
                 _overlayWindow.ApplyStyleChangesToSelection();
                 _onSaveSettings?.Invoke();
             },
-            () => OpenPopover("marks", anchor, isInPlaceRefresh: true)),
+            () => OpenPopover("marks", anchor, isInPlaceRefresh: true),
+            onBeginSliderDrag: () => _overlayWindow.BeginLiveStyleAdjustment(),
+            onLiveSliderPreview: () => _overlayWindow.ApplyLiveStylePreviewToSelection(asyncRedact: true),
+            onCommitSliderDrag: () =>
+            {
+                _overlayWindow.CommitLiveStyleAdjustment();
+                _onSaveSettings?.Invoke();
+            }),
 
         "text" => new TextStylePopoverView(
             _state,
             () => _overlayWindow.ApplyTextStyleToSelectionAndEditor(),
-            () => OpenPopover("text", anchor, isInPlaceRefresh: true)),
+            () => OpenPopover("text", anchor, isInPlaceRefresh: true),
+            onBeginSliderDrag: () => _overlayWindow.BeginLiveStyleAdjustment(),
+            onLiveSliderPreview: () => _overlayWindow.ApplyLiveTextStylePreviewToSelectionAndEditor(),
+            onCommitSliderDrag: () => _overlayWindow.CommitLiveStyleAdjustment()),
 
         "pres" => ToolPopovers.BuildPresentationPopover(
             _state,
