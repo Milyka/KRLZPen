@@ -28,6 +28,7 @@ public sealed class OnlinePopoverView : Border
     private readonly StackPanel _root;
     private readonly StackPanel _asyncSection = new();
     private TextBlock? _statusText;
+    private string _renderedRosterSignature = string.Empty;
 
     public OnlinePopoverView(
         OnlineAuthService auth,
@@ -44,6 +45,10 @@ public sealed class OnlinePopoverView : Border
 
         _root = new StackPanel { Width = 296 };
         BuildUi();
+        _renderedRosterSignature = ComputeLobbySignature();
+
+        Loaded += (_, _) => _lobby.LobbyStateChanged += OnLiveLobbyUpdated;
+        Unloaded += (_, _) => _lobby.LobbyStateChanged -= OnLiveLobbyUpdated;
 
         Child = new ScrollViewer
         {
@@ -52,6 +57,25 @@ public sealed class OnlinePopoverView : Border
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             Content = _root
         };
+    }
+
+    private string ComputeLobbySignature()
+    {
+        if (!_lobby.IsConnected || _lobby.Meta is null)
+            return "disconnected";
+        string membersKey = string.Join(",", _lobby.Members.Select(m => $"{m.Uid}:{(_lobby.MutedMap.TryGetValue(m.Uid, out bool b) && b ? 1 : 0)}"));
+        return $"{_lobby.Meta.Code}|{_lobby.Meta.IsPrivate}|{_lobby.Meta.GlobalDrawLocked}|{membersKey}";
+    }
+
+    private void OnLiveLobbyUpdated()
+    {
+        if (!_lobby.IsConnected)
+            return;
+        string sig = ComputeLobbySignature();
+        if (sig == _renderedRosterSignature)
+            return;
+        _renderedRosterSignature = sig;
+        Dispatcher.BeginInvoke(_onRefreshSelf);
     }
 
     private void BuildUi()
@@ -231,8 +255,11 @@ public sealed class OnlinePopoverView : Border
         };
         createStack.Children.Add(privCheck);
 
-        createStack.Children.Add(MakePrimaryButton(L.T("online.create_btn"), async () =>
+        Button? createBtn = null;
+        createBtn = MakePrimaryButton(L.T("online.create_btn"), async () =>
         {
+            if (createBtn is not null) createBtn.IsEnabled = false;
+            SetStatus("...", isError: false);
             var (ok, err) = await _lobby.CreateLobbyAsync(titleBox.Text, privCheck.IsChecked == true);
             if (ok)
             {
@@ -241,9 +268,11 @@ public sealed class OnlinePopoverView : Border
             }
             else
             {
+                if (createBtn is not null) createBtn.IsEnabled = true;
                 SetStatus(err ?? "Error", isError: true);
             }
-        }));
+        });
+        createStack.Children.Add(createBtn);
         _root.Children.Add(PopoverUi.MakeSectionCard(createStack, new Thickness(0, 0, 0, 6)));
 
         // 3. Join / Sync Overlay by Code

@@ -78,6 +78,7 @@ public sealed class LobbySyncService : IDisposable
             : title.Trim();
         if (cleanTitle.Length > 60) cleanTitle = cleanTitle[..60];
 
+        long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var metaPayload = new
         {
             hostUid = session.Uid,
@@ -87,7 +88,7 @@ public sealed class LobbySyncService : IDisposable
             isPrivate,
             globalDrawLocked = false,
             screenLabel = "Desktop Overlay",
-            createdAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+            createdAt = nowMs
         };
 
         var memberPayload = new
@@ -96,16 +97,48 @@ public sealed class LobbySyncService : IDisposable
             displayName = session.DisplayName,
             handle = session.Handle,
             color = "#60CDFF",
-            joinedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+            joinedAt = nowMs
         };
 
-        bool okMeta = await RtdbPutAsync($"lobbies/{code}/meta", metaPayload, token);
+        var (okMeta, metaErr) = await RtdbPutWithErrorAsync($"lobbies/{code}/meta", metaPayload, token);
         if (!okMeta)
-            return (false, "Failed to create lobby.");
+            return (false, $"Failed to create lobby ({metaErr}).");
 
         await RtdbPutAsync($"lobbies/{code}/members/{session.Uid}", memberPayload, token);
 
+        lock (_stateLock)
+        {
+            ActiveLobbyCode = code;
+            Meta = new OnlineLobbyMeta
+            {
+                HostUid = session.Uid,
+                HostName = session.DisplayName,
+                Title = cleanTitle,
+                Code = code,
+                IsPrivate = isPrivate,
+                GlobalDrawLocked = false,
+                ScreenLabel = "Desktop Overlay",
+                CreatedAt = nowMs
+            };
+            Members =
+            [
+                new OnlineLobbyMember
+                {
+                    Uid = session.Uid,
+                    DisplayName = session.DisplayName,
+                    Handle = session.Handle,
+                    ColorHex = "#60CDFF",
+                    JoinedAt = nowMs
+                }
+            ];
+            MutedMap = new Dictionary<string, bool>();
+            KickedMembers = [];
+            RemoteStrokes = [];
+            RemoteCursors = [];
+        }
+
         StartListening(code);
+        LobbyStateChanged?.Invoke();
         return (true, null);
     }
 
@@ -128,9 +161,10 @@ public sealed class LobbySyncService : IDisposable
             return (false, "kicked");
 
         var metaNode = await RtdbGetAsync($"lobbies/{code}/meta", token);
-        if (metaNode is null)
+        if (metaNode is not JsonObject metaObj)
             return (false, "private_or_not_found");
 
+        long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         string colorHex = PickColorForUid(session.Uid);
         var memberPayload = new
         {
@@ -138,14 +172,46 @@ public sealed class LobbySyncService : IDisposable
             displayName = session.DisplayName,
             handle = session.Handle,
             color = colorHex,
-            joinedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+            joinedAt = nowMs
         };
 
         bool joined = await RtdbPutAsync($"lobbies/{code}/members/{session.Uid}", memberPayload, token);
         if (!joined)
             return (false, "private_no_invite");
 
+        lock (_stateLock)
+        {
+            ActiveLobbyCode = code;
+            Meta = new OnlineLobbyMeta
+            {
+                HostUid = ReadStr(metaObj, "hostUid"),
+                HostName = ReadStr(metaObj, "hostName"),
+                Title = ReadStr(metaObj, "title"),
+                Code = ReadStr(metaObj, "code", code),
+                IsPrivate = ReadBool(metaObj, "isPrivate", true),
+                GlobalDrawLocked = ReadBool(metaObj, "globalDrawLocked", false),
+                ScreenLabel = ReadStr(metaObj, "screenLabel"),
+                CreatedAt = ReadLong(metaObj, "createdAt")
+            };
+            Members =
+            [
+                new OnlineLobbyMember
+                {
+                    Uid = session.Uid,
+                    DisplayName = session.DisplayName,
+                    Handle = session.Handle,
+                    ColorHex = colorHex,
+                    JoinedAt = nowMs
+                }
+            ];
+            MutedMap = new Dictionary<string, bool>();
+            KickedMembers = [];
+            RemoteStrokes = [];
+            RemoteCursors = [];
+        }
+
         StartListening(code);
+        LobbyStateChanged?.Invoke();
         return (true, null);
     }
 
@@ -665,13 +731,26 @@ public sealed class LobbySyncService : IDisposable
 
     private async Task<bool> RtdbPutAsync(string path, object payload, string token)
     {
+        var (ok, _) = await RtdbPutWithErrorAsync(path, payload, token);
+        return ok;
+    }
+
+    private async Task<(bool Ok, string? Error)> RtdbPutWithErrorAsync(string path, object payload, string token)
+    {
         try
         {
             using var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
             using var resp = await _http.PutAsync($"{OnlineConfig.DatabaseUrl}/{path}.json?auth={Uri.EscapeDataString(token)}", content);
-            return resp.IsSuccessStatusCode;
+            if (resp.IsSuccessStatusCode)
+                return (true, null);
+            string body = await resp.Content.ReadAsStringAsync();
+            return (false, $"{(int)resp.StatusCode} {body}");
         }
-        catch { return false; }
+        catch (Exception ex)
+        {
+            CrashLogger.LogException("LobbySyncService.RtdbPutWithErrorAsync", ex);
+            return (false, ex.Message);
+        }
     }
 
     private async Task<bool> RtdbPatchAsync(string path, object payload, string token)
