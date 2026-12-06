@@ -9,6 +9,7 @@ using KRLZPen.Core.Interop;
 using KRLZPen.Core.Layers;
 using KRLZPen.Core.Localization;
 using KRLZPen.Core.Models;
+using KRLZPen.Core.Online;
 using KRLZPen.UI.Popovers;
 
 namespace KRLZPen.UI;
@@ -20,6 +21,8 @@ public partial class ToolbarWindow : Window
     private readonly OverlayWindow _overlayWindow;
     private readonly PopoverWindow _popover;
     private readonly SideSlidersWindow _sideSliders;
+    private readonly OnlineAuthService? _onlineAuth;
+    private readonly LobbySyncService? _lobbySync;
     private readonly double? _initialLeft;
     private readonly double? _initialTop;
     private readonly Action? _onSaveSettings;
@@ -42,17 +45,26 @@ public partial class ToolbarWindow : Window
         SideSlidersWindow sideSliders,
         double? initialLeft = null,
         double? initialTop = null,
-        Action? onSaveSettings = null)
+        Action? onSaveSettings = null,
+        OnlineAuthService? onlineAuth = null,
+        LobbySyncService? lobbySync = null)
     {
         _state = state;
         _layerManager = layerManager;
         _overlayWindow = overlayWindow;
         _popover = popover;
         _sideSliders = sideSliders;
+        _onlineAuth = onlineAuth;
+        _lobbySync = lobbySync;
         _initialLeft = initialLeft;
         _initialTop = initialTop;
         _onSaveSettings = onSaveSettings;
         InitializeComponent();
+
+        if (_onlineAuth is not null)
+            _onlineAuth.SessionChanged += OnOnlineStateChanged;
+        if (_lobbySync is not null)
+            _lobbySync.LobbyStateChanged += OnOnlineStateChanged;
 
         SourceInitialized += OnSourceInitialized;
         Loaded += OnLoaded;
@@ -93,6 +105,16 @@ public partial class ToolbarWindow : Window
         if (!Dispatcher.CheckAccess())
         {
             Dispatcher.BeginInvoke(OnLanguageChanged);
+            return;
+        }
+        RefreshVisualStates();
+    }
+
+    private void OnOnlineStateChanged()
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(OnOnlineStateChanged);
             return;
         }
         RefreshVisualStates();
@@ -305,7 +327,20 @@ public partial class ToolbarWindow : Window
         SetDockButtonState(BtnPresentation, presActive || _popover.ActivePopoverKey == "pres");
         SetDockButtonState(BtnColor, _popover.ActivePopoverKey == "color");
         SetDockButtonState(BtnClear, _popover.ActivePopoverKey == "clear", isDanger: true);
+        SetDockButtonState(BtnOnline, (_lobbySync is { IsConnected: true }) || _popover.ActivePopoverKey == "online");
         SetDockButtonState(BtnSettings, _popover.ActivePopoverKey == "settings");
+
+        OnlineIndicatorDot.Visibility = (_lobbySync is { IsConnected: true } || _onlineAuth is { IsSignedIn: true })
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        OnlineIndicatorDot.Fill = _lobbySync is { IsConnected: true }
+            ? FluentThemeManager.GetBrush("FluentGreen", Brushes.LimeGreen)
+            : FluentThemeManager.GetBrush("FluentAccent", Brushes.DeepSkyBlue);
+        BtnOnline.ToolTip = _lobbySync is { IsConnected: true, Meta: not null }
+            ? $"{L.T("dock.online_tip")} · {_lobbySync.Meta.Code} ({_lobbySync.Members.Count})"
+            : _onlineAuth is { IsSignedIn: true, CurrentSession: not null }
+                ? $"{L.T("dock.online_tip")} · {_onlineAuth.CurrentSession.Handle}"
+                : L.T("dock.online_tip");
 
         BtnPencil.ToolTip = L.F("dock.pencil_tip", L.BrushName(_state.LastPencilKind));
         BtnPaintBrush.ToolTip = L.F("dock.paintbrush_tip", L.BrushName(_state.LastPaintBrushKind));
@@ -561,6 +596,17 @@ public partial class ToolbarWindow : Window
         TogglePopover("clear", BtnClear);
     }
 
+    private void OnOnlineButtonClick(object sender, RoutedEventArgs e)
+    {
+        TogglePopover("online", BtnOnline);
+    }
+
+    private void OnOnlineRightClick(object sender, MouseButtonEventArgs e)
+    {
+        e.Handled = true;
+        TogglePopover("online", BtnOnline);
+    }
+
     private void OnSettingsRightClick(object sender, MouseButtonEventArgs e)
     {
         e.Handled = true;
@@ -774,6 +820,15 @@ public partial class ToolbarWindow : Window
                 OpenPopover("settings", anchor, isInPlaceRefresh: true);
             },
             onSaveSettings: () => _onSaveSettings?.Invoke()),
+
+        "online" => (_onlineAuth is not null && _lobbySync is not null)
+            ? new OnlinePopoverView(
+                _onlineAuth,
+                _lobbySync,
+                _overlayWindow,
+                () => OpenPopover("online", anchor, isInPlaceRefresh: true),
+                RefreshVisualStates)
+            : new Border(),
 
         _ => new Border()
     };

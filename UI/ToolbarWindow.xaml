@@ -214,7 +214,30 @@
 
             <Border x:Name="Sep4" Width="20" Height="1" Background="{DynamicResource FluentDivider}" Margin="0,4" />
 
-            <!-- 11. Settings / Overflow -->
+            <!-- 11. Online Account & Collaborative Screen Lobbies -->
+            <Button x:Name="BtnOnline"
+                    Style="{StaticResource DockOptionButton}"
+                    Click="OnOnlineButtonClick"
+                    PreviewMouseRightButtonDown="OnRightButtonDownSuppress"
+                    PreviewMouseRightButtonUp="OnOnlineRightClick"
+                    ToolTip="Online Account &amp; Screen Lobbies">
+                <Grid Width="18" Height="18">
+                    <Path Data="M9,2.6 A6.4,6.4 0 1 1 8.99,2.6 Z M2.8,9 L15.2,9 M9,2.6 C11.1,4.8 11.1,13.2 9,15.4 C6.9,13.2 6.9,4.8 9,2.6"
+                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                          StrokeThickness="1.35"
+                          StrokeStartLineCap="Round"
+                          StrokeEndLineCap="Round"
+                          Width="15" Height="15" Stretch="Uniform" />
+                    <Ellipse x:Name="OnlineIndicatorDot"
+                             Width="5.5" Height="5.5"
+                             Fill="{DynamicResource FluentGreen}"
+                             HorizontalAlignment="Right"
+                             VerticalAlignment="Top"
+                             Visibility="Collapsed" />
+                </Grid>
+            </Button>
+
+            <!-- 12. Settings / Overflow -->
             <Button x:Name="BtnSettings"
                     Style="{StaticResource DockOptionButton}"
                     Click="OnSettingsButtonClick"

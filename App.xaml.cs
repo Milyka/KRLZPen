@@ -5,6 +5,7 @@ using KRLZPen.Core.Interop;
 using KRLZPen.Core.Layers;
 using KRLZPen.Core.Localization;
 using KRLZPen.Core.Models;
+using KRLZPen.Core.Online;
 using KRLZPen.Core.Persistence;
 using KRLZPen.Core.Security;
 using KRLZPen.UI;
@@ -24,6 +25,8 @@ public partial class App : Application
     private SideSlidersWindow? _sideSlidersWindow;
     private ToolbarWindow? _toolbarWindow;
     private AuthorSignatureWindow? _authorSignatureWindow;
+    private OnlineAuthService? _onlineAuth;
+    private LobbySyncService? _lobbySync;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -41,14 +44,18 @@ public partial class App : Application
         _windowTracker = new WindowTracker();
         _hotkeyManager = new HotkeyManager();
         _trayIcon = new TrayIconManager();
+        _onlineAuth = new OnlineAuthService();
+        _lobbySync = new LobbySyncService(_onlineAuth);
 
         _overlayWindow = new OverlayWindow(_state, _layerManager);
+        _overlayWindow.AttachOnlineServices(_onlineAuth, _lobbySync);
         _overlayWindow.SetZoomCaptureProvider((_, zoom, dpi) =>
             _screenCapture.CaptureAroundCursor(118f, zoom, dpi));
 
         _popoverWindow = new PopoverWindow(_state);
         _sideSlidersWindow = new SideSlidersWindow(_state, _overlayWindow);
-        _toolbarWindow = new ToolbarWindow(_state, _layerManager, _overlayWindow, _popoverWindow, _sideSlidersWindow, loadedSettings.ToolbarLeft, loadedSettings.ToolbarTop, SaveCurrentSettings);
+        _toolbarWindow = new ToolbarWindow(_state, _layerManager, _overlayWindow, _popoverWindow, _sideSlidersWindow, loadedSettings.ToolbarLeft, loadedSettings.ToolbarTop, SaveCurrentSettings, _onlineAuth, _lobbySync);
+        _ = _onlineAuth.TryRestoreSessionAsync();
 
         _overlayWindow.CanvasInteractionStarted += () => _toolbarWindow.ClosePopover(immediate: true);
 
@@ -304,6 +311,8 @@ public partial class App : Application
         _windowTracker?.Dispose();
         _screenCapture?.Dispose();
         _layerManager?.Dispose();
+        _lobbySync?.Dispose();
+        _onlineAuth?.Dispose();
         _authorSignatureWindow?.Close();
         _sideSlidersWindow?.Close();
         _popoverWindow?.Close();

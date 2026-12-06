@@ -98,7 +98,7 @@ public partial class PopoverWindow : Window
         var hit = Mouse.DirectlyOver as DependencyObject;
         while (hit is not null)
         {
-            if (hit is TextBox or ComboBox or ComboBoxItem)
+            if (hit is TextBox or PasswordBox or ComboBox or ComboBoxItem)
                 return true;
             hit = VisualTreeHelper.GetParent(hit);
         }

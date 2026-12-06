@@ -9,6 +9,7 @@ using KRLZPen.Core.Interop;
 using KRLZPen.Core.Layers;
 using KRLZPen.Core.Localization;
 using KRLZPen.Core.Models;
+using KRLZPen.Core.Online;
 using KRLZPen.Core.Recognition;
 using KRLZPen.Core.Smoothing;
 using KRLZPen.Rendering;
@@ -110,6 +111,82 @@ public partial class OverlayWindow : Window
     private TextBox? _textEditorBox;
     private TextCalloutItem? _editingExistingText;
     private object? _editingTextBeforeSnapshot;
+
+    // Collaborative online screen lobby sync
+    private OnlineAuthService? _onlineAuth;
+    private LobbySyncService? _lobbySync;
+
+    public void AttachOnlineServices(OnlineAuthService auth, LobbySyncService lobbySync)
+    {
+        _onlineAuth = auth;
+        _lobbySync = lobbySync;
+        _lobbySync.LobbyStateChanged += OnLobbyStateChanged;
+        _lobbySync.LobbyEndedWithNotice += OnLobbyEndedWithNotice;
+    }
+
+    private void OnLobbyStateChanged()
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(OnLobbyStateChanged);
+            return;
+        }
+        UpdateCaptureExclusionAffinity();
+        SkiaCanvas.InvalidateVisual();
+    }
+
+    private void OnLobbyEndedWithNotice(string reason)
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(() => OnLobbyEndedWithNotice(reason));
+            return;
+        }
+        string key = reason == "kicked" ? "online.toast_kicked" : "online.toast_closed";
+        ShowToast(L.T(key), 3.0);
+        UpdateCaptureExclusionAffinity();
+        SkiaCanvas.InvalidateVisual();
+    }
+
+    private void TryPublishItemToLobby(CanvasItem item)
+    {
+        if (_lobbySync is not { IsConnected: true, SyncLocalStrokesToLobby: true })
+            return;
+
+        var target = _lobbySync.ResolveTargetBounds(this);
+        if (target.Width < 10f || target.Height < 10f)
+            return;
+
+        SKPoint ToNorm(SKPoint p) => new(
+            Math.Clamp((p.X - target.Left) / target.Width, 0f, 1f),
+            Math.Clamp((p.Y - target.Top) / target.Height, 0f, 1f));
+
+        switch (item)
+        {
+            case FreehandStrokeItem stroke when stroke.Samples.Count >= 2:
+            {
+                string tool = stroke.Brush == BrushKind.Marker ? "highlighter" : "pen";
+                var pts = stroke.Samples.Select(s => ToNorm(new SKPoint(s.X, s.Y))).ToList();
+                _ = _lobbySync.PublishStrokeAsync(tool, stroke.Color, stroke.StrokeWidth, pts);
+                break;
+            }
+            case LineShapeItem line:
+            {
+                string tool = line.Kind is LineShapeKind.Arrow or LineShapeKind.DoubleArrow or LineShapeKind.CurvedArrow or LineShapeKind.ElbowArrow
+                    ? "arrow" : "pen";
+                _ = _lobbySync.PublishStrokeAsync(tool, line.Color, line.StrokeWidth, [ToNorm(line.Start), ToNorm(line.End)]);
+                break;
+            }
+            case GeometricShapeItem shape:
+            {
+                var r = shape.Rect.Standardized;
+                string tool = shape.Kind == GeometricShapeKind.Ellipse ? "ellipse" : "rect";
+                _ = _lobbySync.PublishStrokeAsync(tool, shape.Color, shape.StrokeWidth,
+                    [ToNorm(new SKPoint(r.Left, r.Top)), ToNorm(new SKPoint(r.Right, r.Bottom))]);
+                break;
+            }
+        }
+    }
     private SKPoint _editingTextPosition;
     private bool _isCommittingText;
 
@@ -263,7 +340,8 @@ public partial class OverlayWindow : Window
 
         bool exclude = _state.IsZoomActive ||
                        (_state.IsDrawMode && _state.ActiveTool == ToolType.Eyedropper) ||
-                       HasActiveLiveRedactItems();
+                       HasActiveLiveRedactItems() ||
+                       (_lobbySync is { IsConnected: true });
         uint affinity = exclude ? NativeMethods.WDA_EXCLUDEFROMCAPTURE : NativeMethods.WDA_NONE;
         NativeMethods.SetWindowDisplayAffinity(_hwnd, affinity);
     }
@@ -949,6 +1027,7 @@ public partial class OverlayWindow : Window
                         ApplyEndTaper(stroke, _state.RibbonTaperStrength);
                     layer.Undo.ExecuteAndPush(new AddItemCommand(layer, stroke));
                     _layerManager.SyncStateFromActiveLayer();
+                    TryPublishItemToLobby(stroke);
                 }
                 ResetHoldToSnapState();
                 _activePreviewItem = null;
@@ -974,6 +1053,7 @@ public partial class OverlayWindow : Window
                         line.ControlPoint = line.GetEffectiveControlPoint();
                     layer.Undo.ExecuteAndPush(new AddItemCommand(layer, line));
                     _layerManager.SyncStateFromActiveLayer();
+                    TryPublishItemToLobby(line);
                 }
                 _activePreviewItem = null;
                 break;
@@ -985,6 +1065,7 @@ public partial class OverlayWindow : Window
                     shape.Rect = shape.Rect.Standardized;
                     layer.Undo.ExecuteAndPush(new AddItemCommand(layer, shape));
                     _layerManager.SyncStateFromActiveLayer();
+                    TryPublishItemToLobby(shape);
                 }
                 _activePreviewItem = null;
                 break;
@@ -2829,6 +2910,16 @@ public partial class OverlayWindow : Window
                 _transformMode,
                 isActivelyRotating,
                 _cursorLogical);
+
+            if (_lobbySync is { IsConnected: true })
+            {
+                _renderer.DrawRemoteLobbyLayer(
+                    canvas,
+                    _lobbySync.ResolveTargetBounds(this),
+                    _lobbySync.RemoteStrokes,
+                    _lobbySync.RemoteCursors,
+                    _onlineAuth?.CurrentSession?.Uid);
+            }
 
             canvas.Restore();
         }

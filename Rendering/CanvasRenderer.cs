@@ -1,5 +1,6 @@
 using KRLZPen.Core.Layers;
 using KRLZPen.Core.Models;
+using KRLZPen.Core.Online;
 using KRLZPen.UI;
 using SkiaSharp;
 
@@ -2052,5 +2053,128 @@ public sealed class CanvasRenderer
         canvas.DrawRoundRect(rect, 9f, 9f, bg);
         canvas.DrawRoundRect(rect, 9f, 9f, border);
         canvas.DrawText(message, rect.Left + 14f, rect.Bottom - 10f, font, text);
+    }
+
+    /// <summary>
+    /// Renders friends' live collaborative lobby strokes and colored name cursors mapped from
+    /// normalized 0..1 coordinates directly onto the chosen target monitor bounds on the desktop.
+    /// </summary>
+    public void DrawRemoteLobbyLayer(
+        SKCanvas canvas,
+        SKRect targetBounds,
+        IReadOnlyList<OnlineStroke> strokes,
+        IReadOnlyList<OnlineRemoteCursor> cursors,
+        string? localUid)
+    {
+        if (targetBounds.Width <= 4f || targetBounds.Height <= 4f)
+            return;
+
+        float bx = targetBounds.Left;
+        float by = targetBounds.Top;
+        float bw = targetBounds.Width;
+        float bh = targetBounds.Height;
+
+        canvas.Save();
+        canvas.ClipRect(targetBounds);
+
+        using var strokePaint = new SKPaint
+        {
+            IsAntialias = true,
+            Style = SKPaintStyle.Stroke,
+            StrokeCap = SKStrokeCap.Round,
+            StrokeJoin = SKStrokeJoin.Round
+        };
+
+        for (int i = 0; i < strokes.Count; i++)
+        {
+            var s = strokes[i];
+            if (s.Points.Count < 2)
+                continue;
+            // Avoid double-drawing strokes created locally on this desktop layer
+            if (!string.IsNullOrEmpty(localUid) && s.AuthorUid == localUid && s.Id.StartsWith("d_", StringComparison.Ordinal))
+                continue;
+
+            byte alpha = s.Tool == "highlighter" ? (byte)96 : (byte)255;
+            strokePaint.Color = s.Color.WithAlpha(alpha);
+            strokePaint.StrokeWidth = s.Width;
+
+            var p0 = s.Points[0];
+            var pLast = s.Points[^1];
+            float x1 = bx + p0.X * bw;
+            float y1 = by + p0.Y * bh;
+            float x2 = bx + pLast.X * bw;
+            float y2 = by + pLast.Y * bh;
+
+            switch (s.Tool)
+            {
+                case "rect":
+                {
+                    var r = new SKRect(MathF.Min(x1, x2), MathF.Min(y1, y2), MathF.Max(x1, x2), MathF.Max(y1, y2));
+                    canvas.DrawRect(r, strokePaint);
+                    break;
+                }
+                case "ellipse":
+                {
+                    var r = new SKRect(MathF.Min(x1, x2), MathF.Min(y1, y2), MathF.Max(x1, x2), MathF.Max(y1, y2));
+                    canvas.DrawOval(r, strokePaint);
+                    break;
+                }
+                case "arrow":
+                {
+                    canvas.DrawLine(x1, y1, x2, y2, strokePaint);
+                    float angle = MathF.Atan2(y2 - y1, x2 - x1);
+                    float headLen = MathF.Max(12f, s.Width * 3.5f);
+                    float a1 = angle - MathF.PI / 6f;
+                    float a2 = angle + MathF.PI / 6f;
+                    canvas.DrawLine(x2, y2, x2 - headLen * MathF.Cos(a1), y2 - headLen * MathF.Sin(a1), strokePaint);
+                    canvas.DrawLine(x2, y2, x2 - headLen * MathF.Cos(a2), y2 - headLen * MathF.Sin(a2), strokePaint);
+                    break;
+                }
+                default:
+                {
+                    using var path = new SKPath();
+                    path.MoveTo(x1, y1);
+                    for (int pi = 1; pi < s.Points.Count; pi++)
+                    {
+                        var pt = s.Points[pi];
+                        path.LineTo(bx + pt.X * bw, by + pt.Y * bh);
+                    }
+                    canvas.DrawPath(path, strokePaint);
+                    break;
+                }
+            }
+        }
+
+        // Live friend cursors with rounded name badges
+        if (cursors.Count > 0)
+        {
+            using var cursorFont = FontCache.CreateFont("Segoe UI", 11f, bold: true, italic: false);
+            using var dotFill = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Fill };
+            using var dotRim = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 1.8f, Color = SKColors.White };
+            using var badgeBg = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Fill };
+            using var badgeInk = new SKPaint { IsAntialias = true, Color = new SKColor(0x07, 0x13, 0x1D) };
+
+            for (int ci = 0; ci < cursors.Count; ci++)
+            {
+                var c = cursors[ci];
+                float cx = bx + c.X * bw;
+                float cy = by + c.Y * bh;
+
+                dotFill.Color = c.Color;
+                canvas.DrawCircle(cx, cy, 5f, dotFill);
+                canvas.DrawCircle(cx, cy, 5f, dotRim);
+
+                if (!string.IsNullOrWhiteSpace(c.Name))
+                {
+                    float tw = cursorFont.MeasureText(c.Name);
+                    var pill = new SKRect(cx + 8f, cy + 4f, cx + 20f + tw, cy + 23f);
+                    badgeBg.Color = c.Color;
+                    canvas.DrawRoundRect(pill, 5f, 5f, badgeBg);
+                    canvas.DrawText(c.Name, pill.Left + 6f, pill.Bottom - 5f, cursorFont, badgeInk);
+                }
+            }
+        }
+
+        canvas.Restore();
     }
 }
