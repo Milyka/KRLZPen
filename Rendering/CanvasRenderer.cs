@@ -143,6 +143,9 @@ public sealed class CanvasRenderer
             case BlurRedactItem redact:
                 DrawBlurRedact(canvas, redact);
                 break;
+            case CustomStampItem customStamp:
+                DrawCustomStamp(canvas, customStamp);
+                break;
         }
 
         if (hasTransform)
@@ -1200,6 +1203,36 @@ public sealed class CanvasRenderer
     private static void DrawMarkStamp(SKCanvas canvas, MarkStampItem mark) =>
         VectorMarksRenderer.DrawMarkOrStamp(canvas, mark);
 
+    private static void DrawCustomStamp(SKCanvas canvas, CustomStampItem item)
+    {
+        var r = item.Rect.Standardized;
+        if (r.Width < 2f || r.Height < 2f)
+            return;
+
+        var bmp = Core.Persistence.CustomStampStore.LoadBitmap(item.StampId);
+        if (bmp is null || bmp.Handle == IntPtr.Zero || bmp.IsNull)
+            return;
+
+        using var pix = bmp.PeekPixels();
+        using var img = pix is not null ? SKImage.FromPixels(pix) : SKImage.FromBitmap(bmp);
+        var sampling = item.IsPixelArt
+            ? new SKSamplingOptions(SKFilterMode.Nearest)
+            : new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear);
+
+        using var paint = new SKPaint
+        {
+            IsAntialias = !item.IsPixelArt,
+            Color = new SKColor(255, 255, 255, item.Opacity)
+        };
+
+        if (item.TintWithBrushColor)
+        {
+            paint.ColorFilter = SKColorFilter.CreateBlendMode(item.Color.WithAlpha(item.Opacity), SKBlendMode.SrcIn);
+        }
+
+        canvas.DrawImage(img, r, sampling, paint);
+    }
+
     private static void DrawBlurRedact(SKCanvas canvas, BlurRedactItem redact)
     {
         var r = redact.GetBounds();
@@ -1255,7 +1288,8 @@ public sealed class CanvasRenderer
         {
             bool isBlur = redact.Mode == RedactMode.FrostedBlur ||
                           (redact.Mode == RedactMode.FreehandBrush && redact.FreehandEffect == RedactFreehandEffect.FrostedBlur);
-            using var img = SKImage.FromBitmap(redact.RedactedBitmap);
+            using var pix = redact.RedactedBitmap.PeekPixels();
+            using var img = pix is not null ? SKImage.FromPixels(pix) : SKImage.FromBitmap(redact.RedactedBitmap);
             var sampling = isBlur
                 ? new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None)
                 : new SKSamplingOptions(SKFilterMode.Nearest);
@@ -1938,7 +1972,8 @@ public sealed class CanvasRenderer
             ? new SKSamplingOptions(SKFilterMode.Nearest)
             : new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None);
 
-        using var img = SKImage.FromBitmap(capturedBitmap);
+        using var pix = capturedBitmap.PeekPixels();
+        using var img = pix is not null ? SKImage.FromPixels(pix) : SKImage.FromBitmap(capturedBitmap);
         canvas.DrawImage(img, lensRect, sampling);
 
         canvas.Save();
@@ -2094,7 +2129,9 @@ public sealed class CanvasRenderer
             if (!string.IsNullOrEmpty(localUid) && s.AuthorUid == localUid && s.Id.StartsWith("d_", StringComparison.Ordinal))
                 continue;
 
-            byte alpha = s.Tool == "highlighter" ? (byte)96 : (byte)255;
+            byte alpha = s.Tool == "highlighter"
+                ? (byte)Math.Clamp(MathF.Round(MathF.Min(s.Opacity, 0.55f) * 255f), 20, 160)
+                : (byte)Math.Clamp(MathF.Round(s.Opacity * 255f), 15, 255);
             strokePaint.Color = s.Color.WithAlpha(alpha);
             strokePaint.StrokeWidth = s.Width;
 

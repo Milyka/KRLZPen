@@ -106,6 +106,11 @@ public static class BuildIntegrityService
         try
         {
             string? path = Environment.ProcessPath;
+            if (!string.IsNullOrWhiteSpace(path) &&
+                string.Equals(Path.GetFileName(path), "dotnet.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                path = null;
+            }
             if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
             {
                 // Avoid calling Assembly.Location on single-file publish if ProcessPath is unavailable

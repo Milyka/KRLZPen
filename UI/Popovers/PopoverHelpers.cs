@@ -25,25 +25,41 @@ internal static class PopoverUi
         return b;
     }
 
+    // Pre-frozen fallback brushes so property getters allocate ZERO throwaway SolidColorBrushes
+    private static readonly SolidColorBrush FallbackAccent = MakeFrozenBrush(Color.FromRgb(0x60, 0xCD, 0xFF));
+    private static readonly SolidColorBrush FallbackAccentSoft = MakeFrozenBrush(Color.FromArgb(50, 0x60, 0xCD, 0xFF));
+    private static readonly SolidColorBrush FallbackAccentBorder = MakeFrozenBrush(Color.FromArgb(170, 0x60, 0xCD, 0xFF));
+    private static readonly SolidColorBrush FallbackCardFill = MakeFrozenBrush(Color.FromArgb(18, 255, 255, 255));
+    private static readonly SolidColorBrush FallbackHover = MakeFrozenBrush(Color.FromArgb(20, 255, 255, 255));
+    private static readonly SolidColorBrush FallbackPressed = MakeFrozenBrush(Color.FromArgb(12, 255, 255, 255));
+    private static readonly SolidColorBrush FallbackActive = MakeFrozenBrush(Color.FromArgb(30, 255, 255, 255));
+    private static readonly SolidColorBrush FallbackBorderSubtle = MakeFrozenBrush(Color.FromArgb(28, 255, 255, 255));
+    private static readonly SolidColorBrush FallbackDivider = MakeFrozenBrush(Color.FromArgb(24, 255, 255, 255));
+    private static readonly SolidColorBrush FallbackGreen = MakeFrozenBrush(Color.FromRgb(0x4C, 0xE0, 0x9B));
+    private static readonly SolidColorBrush FallbackDanger = MakeFrozenBrush(Color.FromRgb(0xFF, 0x5F, 0x6D));
+    private static readonly SolidColorBrush FallbackDangerSoft = MakeFrozenBrush(Color.FromArgb(50, 0xFF, 0x5F, 0x6D));
+    private static readonly SolidColorBrush FallbackSwatchGap = MakeFrozenBrush(Color.FromRgb(0x1C, 0x1D, 0x21));
+    private static readonly SolidColorBrush FallbackSwatchRing = MakeFrozenBrush(Color.FromArgb(80, 255, 255, 255));
+
     // Live theme-aware Fluent tokens (automatically adapt to Dark / Light Frosted Glass + System Accent)
     public static Brush TextPrimary => FluentThemeManager.GetBrush("FluentTextPrimary", Brushes.White);
     public static Brush TextSecondary => FluentThemeManager.GetBrush("FluentTextSecondary", Brushes.LightGray);
     public static Brush TextMuted => FluentThemeManager.GetBrush("FluentTextMuted", Brushes.Gray);
-    public static Brush Accent => FluentThemeManager.GetBrush("FluentAccent", new SolidColorBrush(Color.FromRgb(0x60, 0xCD, 0xFF)));
-    public static Brush AccentSoft => FluentThemeManager.GetBrush("FluentAccentSoft", new SolidColorBrush(Color.FromArgb(50, 0x60, 0xCD, 0xFF)));
-    public static Brush AccentBorder => FluentThemeManager.GetBrush("FluentAccentBorder", new SolidColorBrush(Color.FromArgb(170, 0x60, 0xCD, 0xFF)));
-    public static Brush CardFill => FluentThemeManager.GetBrush("FluentCardFill", new SolidColorBrush(Color.FromArgb(18, 255, 255, 255)));
-    public static Brush SurfaceSubtle => FluentThemeManager.GetBrush("FluentCardFill", new SolidColorBrush(Color.FromArgb(18, 255, 255, 255)));
-    public static Brush SurfaceHover => FluentThemeManager.GetBrush("FluentControlHover", new SolidColorBrush(Color.FromArgb(20, 255, 255, 255)));
-    public static Brush SurfacePressed => FluentThemeManager.GetBrush("FluentControlPressed", new SolidColorBrush(Color.FromArgb(12, 255, 255, 255)));
-    public static Brush SurfaceActive => FluentThemeManager.GetBrush("FluentControlActive", new SolidColorBrush(Color.FromArgb(30, 255, 255, 255)));
-    public static Brush BorderSubtle => FluentThemeManager.GetBrush("FluentSubtleBorder", new SolidColorBrush(Color.FromArgb(28, 255, 255, 255)));
-    public static Brush DividerBrush => FluentThemeManager.GetBrush("FluentDivider", new SolidColorBrush(Color.FromArgb(24, 255, 255, 255)));
-    public static Brush GreenAccent => FluentThemeManager.GetBrush("FluentGreen", new SolidColorBrush(Color.FromRgb(0x4C, 0xE0, 0x9B)));
-    public static Brush Danger => FluentThemeManager.GetBrush("FluentDanger", new SolidColorBrush(Color.FromRgb(0xFF, 0x5F, 0x6D)));
-    public static Brush DangerSoft => FluentThemeManager.GetBrush("FluentDangerSoft", new SolidColorBrush(Color.FromArgb(50, 0xFF, 0x5F, 0x6D)));
-    public static Brush SwatchGap => FluentThemeManager.GetBrush("FluentSwatchGap", new SolidColorBrush(Color.FromRgb(0x1C, 0x1D, 0x21)));
-    public static Brush SwatchRing => FluentThemeManager.GetBrush("FluentSwatchRing", new SolidColorBrush(Color.FromArgb(80, 255, 255, 255)));
+    public static Brush Accent => FluentThemeManager.GetBrush("FluentAccent", FallbackAccent);
+    public static Brush AccentSoft => FluentThemeManager.GetBrush("FluentAccentSoft", FallbackAccentSoft);
+    public static Brush AccentBorder => FluentThemeManager.GetBrush("FluentAccentBorder", FallbackAccentBorder);
+    public static Brush CardFill => FluentThemeManager.GetBrush("FluentCardFill", FallbackCardFill);
+    public static Brush SurfaceSubtle => FluentThemeManager.GetBrush("FluentCardFill", FallbackCardFill);
+    public static Brush SurfaceHover => FluentThemeManager.GetBrush("FluentControlHover", FallbackHover);
+    public static Brush SurfacePressed => FluentThemeManager.GetBrush("FluentControlPressed", FallbackPressed);
+    public static Brush SurfaceActive => FluentThemeManager.GetBrush("FluentControlActive", FallbackActive);
+    public static Brush BorderSubtle => FluentThemeManager.GetBrush("FluentSubtleBorder", FallbackBorderSubtle);
+    public static Brush DividerBrush => FluentThemeManager.GetBrush("FluentDivider", FallbackDivider);
+    public static Brush GreenAccent => FluentThemeManager.GetBrush("FluentGreen", FallbackGreen);
+    public static Brush Danger => FluentThemeManager.GetBrush("FluentDanger", FallbackDanger);
+    public static Brush DangerSoft => FluentThemeManager.GetBrush("FluentDangerSoft", FallbackDangerSoft);
+    public static Brush SwatchGap => FluentThemeManager.GetBrush("FluentSwatchGap", FallbackSwatchGap);
+    public static Brush SwatchRing => FluentThemeManager.GetBrush("FluentSwatchRing", FallbackSwatchRing);
 
     public static Color ToWpf(SKColor c) => Color.FromArgb(c.Alpha, c.Red, c.Green, c.Blue);
 

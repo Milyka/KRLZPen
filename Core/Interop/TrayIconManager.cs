@@ -11,14 +11,18 @@ namespace KRLZPen.Core.Interop;
 /// <summary>
 /// Pure Win32 Shell_NotifyIcon tray manager with a programmatically generated vector HICON
 /// and a sleek dark WPF context menu (zero WinForms dependency).
+/// Uses a dedicated hidden message-only HWND so right-clicking the tray never calls
+/// SetForegroundWindow on the fullscreen OverlayWindow (preventing game minimization!).
+/// Also handles Explorer TaskbarCreated broadcasts so the icon recovers automatically.
 /// </summary>
 public sealed class TrayIconManager : IDisposable
 {
     private const uint TrayIconId = 0x4B52; // "KR"
     private const uint TrayCallbackMsg = NativeMethods.WM_USER + 0x55;
 
+    private HwndSource? _trayHost;
     private IntPtr _hwnd;
-    private HwndSource? _hwndSource;
+    private uint _taskbarCreatedMsg;
     private IntPtr _hIconIdle;
     private IntPtr _hIconDrawMode;
     private bool _isDrawModeIconActive;
@@ -27,22 +31,48 @@ public sealed class TrayIconManager : IDisposable
 
     public event Action? ToggleToolbarRequested;
     public event Action? ToggleDrawModeRequested;
+    public event Action? ToggleGamingSafeModeRequested;
+    public event Action? OpenSettingsRequested;
     public event Action? ToggleSpotlightRequested;
     public event Action? ToggleZoomRequested;
     public event Action? ClearLayerRequested;
     public event Action? ExitRequested;
 
-    public void Attach(IntPtr hwnd)
+    public bool IsGamingSafeModeEnabled { get; set; }
+
+    public void Attach(IntPtr fallbackHwnd = default)
     {
-        if (_added || hwnd == IntPtr.Zero)
+        if (_added || _disposed)
             return;
 
-        _hwnd = hwnd;
-        _hwndSource = HwndSource.FromHwnd(hwnd);
-        _hwndSource?.AddHook(WndProc);
+        _taskbarCreatedMsg = NativeMethods.RegisterWindowMessage("TaskbarCreated");
+
+        // Dedicated tiny hidden host window so SetForegroundWindow for ContextMenu never focuses OverlayWindow!
+        var parameters = new HwndSourceParameters("KRLZPenTrayHost")
+        {
+            Width = 0,
+            Height = 0,
+            PositionX = -32000,
+            PositionY = -32000,
+            WindowStyle = 0x00000000 // WS_OVERLAPPED (hidden, non-visible)
+        };
+        _trayHost = new HwndSource(parameters);
+        _trayHost.AddHook(WndProc);
+        _hwnd = _trayHost.Handle != IntPtr.Zero ? _trayHost.Handle : fallbackHwnd;
+
+        if (_hwnd == IntPtr.Zero)
+            return;
 
         _hIconIdle = CreateAppHIcon(32, showDrawStatusDot: false);
         _hIconDrawMode = CreateAppHIcon(32, showDrawStatusDot: true);
+
+        AddTrayIcon();
+    }
+
+    private void AddTrayIcon()
+    {
+        if (_hwnd == IntPtr.Zero || _disposed)
+            return;
 
         var nid = new NativeMethods.NOTIFYICONDATA
         {
@@ -51,7 +81,7 @@ public sealed class TrayIconManager : IDisposable
             uID = TrayIconId,
             uFlags = NativeMethods.NIF_MESSAGE | NativeMethods.NIF_ICON | NativeMethods.NIF_TIP,
             uCallbackMessage = TrayCallbackMsg,
-            hIcon = _hIconIdle,
+            hIcon = _isDrawModeIconActive ? _hIconDrawMode : _hIconIdle,
             szTip = L.T("tray.tip_default")
         };
 
@@ -99,9 +129,16 @@ public sealed class TrayIconManager : IDisposable
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
+        if (_taskbarCreatedMsg != 0 && (uint)msg == _taskbarCreatedMsg)
+        {
+            _added = false;
+            AddTrayIcon();
+            return IntPtr.Zero;
+        }
+
         if (msg == (int)TrayCallbackMsg)
         {
-            int mouseMsg = lParam.ToInt32() & 0xFFFF;
+            int mouseMsg = unchecked((int)(long)lParam) & 0xFFFF;
             if (mouseMsg == NativeMethods.WM_LBUTTONUP || mouseMsg == NativeMethods.WM_LBUTTONDBLCLK)
             {
                 ToggleToolbarRequested?.Invoke();
@@ -129,7 +166,8 @@ public sealed class TrayIconManager : IDisposable
 
     private void ShowContextMenu()
     {
-        // Classic Win32 Shell_NotifyIcon requirement so clicking outside reliably dismisses the popup menu
+        // Focus ONLY the tiny hidden tray host window so clicking outside dismisses the menu
+        // without EVER foregrounding the fullscreen OverlayWindow.
         if (_hwnd != IntPtr.Zero)
             _ = NativeMethods.SetForegroundWindow(_hwnd);
 
@@ -143,6 +181,12 @@ public sealed class TrayIconManager : IDisposable
 
         menu.Items.Add(MakeMenuItem(L.T("tray.show_hide"), () => ToggleToolbarRequested?.Invoke()));
         menu.Items.Add(MakeMenuItem(L.T("tray.toggle_draw"), () => ToggleDrawModeRequested?.Invoke()));
+        string gamingLabel = IsGamingSafeModeEnabled
+            ? $"✓ {L.T("tray.gaming_safe_mode")}"
+            : L.T("tray.gaming_safe_mode");
+        menu.Items.Add(MakeMenuItem(gamingLabel, () => ToggleGamingSafeModeRequested?.Invoke()));
+        menu.Items.Add(MakeMenuItem(L.T("tray.settings_hub"), () => OpenSettingsRequested?.Invoke()));
+        menu.Items.Add(new Separator());
         menu.Items.Add(MakeMenuItem(L.T("tray.toggle_spotlight"), () => ToggleSpotlightRequested?.Invoke()));
         menu.Items.Add(MakeMenuItem(L.T("tray.toggle_zoom"), () => ToggleZoomRequested?.Invoke()));
         menu.Items.Add(MakeMenuItem(L.T("tray.clear_layer"), () => ClearLayerRequested?.Invoke()));
@@ -182,6 +226,7 @@ public sealed class TrayIconManager : IDisposable
                     using var srcBmp = SKBitmap.Decode(stream);
                     if (srcBmp is not null)
                     {
+                        srcBmp.SetImmutable();
                         using var srcImg = SKImage.FromBitmap(srcBmp);
                         var sampling = new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear);
                         canvas.DrawImage(srcImg, new SKRect(0, 0, size, size), sampling);
@@ -238,6 +283,7 @@ public sealed class TrayIconManager : IDisposable
 
         IntPtr colorBmp = IntPtr.Zero;
         IntPtr maskBmp = IntPtr.Zero;
+        IntPtr zeroMaskPtr = IntPtr.Zero;
         try
         {
             var bmi = new NativeMethods.BITMAPINFO
@@ -263,7 +309,15 @@ public sealed class TrayIconManager : IDisposable
                 Buffer.MemoryCopy(bmp.GetPixels().ToPointer(), bits.ToPointer(), byteCount, byteCount);
             }
 
-            maskBmp = NativeMethods.CreateBitmap(size, size, 1, 1, IntPtr.Zero);
+            // Explicitly zero-initialized 1bpp AND mask so no random heap garbage appears in tray icon alpha
+            int maskBytes = ((size + 15) / 16) * 2 * size;
+            zeroMaskPtr = Marshal.AllocHGlobal(maskBytes);
+            unsafe
+            {
+                new Span<byte>(zeroMaskPtr.ToPointer(), maskBytes).Clear();
+            }
+
+            maskBmp = NativeMethods.CreateBitmap(size, size, 1, 1, zeroMaskPtr);
             var iconInfo = new NativeMethods.ICONINFO
             {
                 fIcon = true,
@@ -277,6 +331,7 @@ public sealed class TrayIconManager : IDisposable
         }
         finally
         {
+            if (zeroMaskPtr != IntPtr.Zero) Marshal.FreeHGlobal(zeroMaskPtr);
             if (colorBmp != IntPtr.Zero) _ = NativeMethods.DeleteObject(colorBmp);
             if (maskBmp != IntPtr.Zero) _ = NativeMethods.DeleteObject(maskBmp);
             _ = NativeMethods.ReleaseDC(IntPtr.Zero, screenDc);
@@ -313,8 +368,13 @@ public sealed class TrayIconManager : IDisposable
             _hIconDrawMode = IntPtr.Zero;
         }
 
-        _hwndSource?.RemoveHook(WndProc);
-        _hwndSource = null;
+        if (_trayHost is not null)
+        {
+            _trayHost.RemoveHook(WndProc);
+            _trayHost.Dispose();
+            _trayHost = null;
+        }
+
         _hwnd = IntPtr.Zero;
     }
 }

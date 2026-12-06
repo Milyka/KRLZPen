@@ -1,4 +1,5 @@
 using System.IO;
+using System.Net;
 using System.Net.Http;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -7,6 +8,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Windows;
 using KRLZPen.Core.Diagnostics;
+using Microsoft.Win32;
 using SkiaSharp;
 
 namespace KRLZPen.Core.Online;
@@ -14,7 +16,7 @@ namespace KRLZPen.Core.Online;
 /// <summary>
 /// Real-time Firebase Realtime Database SSE client for KRLZ Pen collaborative screen lobbies.
 /// Streams friends' strokes, live cursors, members, privacy, mute, and kick updates straight
-/// into OverlayWindow with zero extra third-party NuGet dependencies.
+/// into OverlayWindow or GuestLobbyWindow, plus WebRTC guest signaling for live host video.
 /// </summary>
 public sealed class LobbySyncService : IDisposable
 {
@@ -23,17 +25,24 @@ public sealed class LobbySyncService : IDisposable
         "#60CDFF", "#FF6B8B", "#3DDC84", "#FFC400", "#A78BFA", "#FB923C", "#2DD4BF"
     ];
 
+    private static readonly TimeSpan SseKeepAliveTimeout = TimeSpan.FromSeconds(55);
+
     private readonly OnlineAuthService _auth;
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(15) };
     private readonly HttpClient _sseHttp = new() { Timeout = Timeout.InfiniteTimeSpan };
     private readonly object _stateLock = new();
 
     private CancellationTokenSource? _sseCts;
-    private JsonObject _lobbyJson = new();
+    private CancellationTokenSource? _signalCts;
+    private JsonObject _stateJson = new();
+    private List<OnlineTargetMonitor>? _cachedMonitors;
+    private IntPtr _cachedOverlayHwnd;
+    private bool _displayHooked;
 
     public string? ActiveLobbyCode { get; private set; }
     public bool IsConnected => !string.IsNullOrEmpty(ActiveLobbyCode);
     public bool IsHost => Meta is not null && _auth.CurrentSession is not null && Meta.HostUid == _auth.CurrentSession.Uid;
+    public bool IsGuest => IsConnected && !IsHost;
     public bool SyncLocalStrokesToLobby { get; set; } = true;
     public int TargetMonitorIndex { get; set; } // 0 = Primary monitor by default
 
@@ -44,12 +53,38 @@ public sealed class LobbySyncService : IDisposable
     public IReadOnlyList<OnlineStroke> RemoteStrokes { get; private set; } = [];
     public IReadOnlyList<OnlineRemoteCursor> RemoteCursors { get; private set; } = [];
 
+    public bool CanCurrentUserDraw
+    {
+        get
+        {
+            if (!IsConnected || _auth.CurrentSession is null) return false;
+            if (IsHost) return true;
+            if (Meta?.GlobalDrawLocked == true) return false;
+            return !MutedMap.TryGetValue(_auth.CurrentSession.Uid, out bool muted) || !muted;
+        }
+    }
+
     public event Action? LobbyStateChanged;
     public event Action<string>? LobbyEndedWithNotice;
+
+    // WebRTC Guest Signaling events (fed directly to GuestLobbyWindow's WebView2 video player)
+    public event Action<string, string>? SignalOfferReceived; // (type, sdp)
+    public event Action<string>? SignalHostIceReceived;       // raw JSON candidate object
+    public event Action? SignalCleared;
 
     public LobbySyncService(OnlineAuthService auth)
     {
         _auth = auth;
+        SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+        _displayHooked = true;
+    }
+
+    private void OnDisplaySettingsChanged(object? sender, EventArgs e)
+    {
+        lock (_stateLock)
+        {
+            _cachedMonitors = null;
+        }
     }
 
     public static string GenerateLobbyCode()
@@ -100,11 +135,11 @@ public sealed class LobbySyncService : IDisposable
             joinedAt = nowMs
         };
 
-        var (okMeta, metaErr) = await RtdbPutWithErrorAsync($"lobbies/{code}/meta", metaPayload, token);
+        var (okMeta, metaErr) = await RtdbPutWithErrorAsync($"lobbies/{code}/state/meta", metaPayload, token);
         if (!okMeta)
             return (false, $"Failed to create lobby ({metaErr}).");
 
-        await RtdbPutAsync($"lobbies/{code}/members/{session.Uid}", memberPayload, token);
+        await RtdbPutAsync($"lobbies/{code}/state/members/{session.Uid}", memberPayload, token);
 
         lock (_stateLock)
         {
@@ -160,7 +195,7 @@ public sealed class LobbySyncService : IDisposable
         if (kickedNode is not null)
             return (false, "kicked");
 
-        var metaNode = await RtdbGetAsync($"lobbies/{code}/meta", token);
+        var metaNode = await RtdbGetAsync($"lobbies/{code}/state/meta", token);
         if (metaNode is not JsonObject metaObj)
             return (false, "private_or_not_found");
 
@@ -175,7 +210,7 @@ public sealed class LobbySyncService : IDisposable
             joinedAt = nowMs
         };
 
-        bool joined = await RtdbPutAsync($"lobbies/{code}/members/{session.Uid}", memberPayload, token);
+        bool joined = await RtdbPutAsync($"lobbies/{code}/state/members/{session.Uid}", memberPayload, token);
         if (!joined)
             return (false, "private_no_invite");
 
@@ -222,6 +257,7 @@ public sealed class LobbySyncService : IDisposable
         var session = _auth.CurrentSession;
 
         StopListening();
+        StopGuestSignalListener();
 
         if (!string.IsNullOrEmpty(code) && session is not null)
         {
@@ -234,9 +270,10 @@ public sealed class LobbySyncService : IDisposable
                 }
                 else
                 {
-                    await RtdbDeleteAsync($"lobbies/{code}/members/{session.Uid}", token);
-                    await RtdbDeleteAsync($"lobbies/{code}/cursors/{session.Uid}", token);
-                    await RtdbDeleteAsync($"lobbies/{code}/signals/{session.Uid}", token);
+                    await Task.WhenAll(
+                        RtdbDeleteAsync($"lobbies/{code}/state/members/{session.Uid}", token),
+                        RtdbDeleteAsync($"lobbies/{code}/state/cursors/{session.Uid}", token),
+                        RtdbDeleteAsync($"lobbies/{code}/signals/{session.Uid}", token));
                 }
             }
         }
@@ -244,7 +281,7 @@ public sealed class LobbySyncService : IDisposable
         lock (_stateLock)
         {
             ActiveLobbyCode = null;
-            _lobbyJson = new JsonObject();
+            _stateJson = new JsonObject();
             Meta = null;
             Members = [];
             MutedMap = new Dictionary<string, bool>();
@@ -261,7 +298,7 @@ public sealed class LobbySyncService : IDisposable
         if (!IsHost || string.IsNullOrEmpty(ActiveLobbyCode)) return;
         string? token = await _auth.GetValidIdTokenAsync();
         if (string.IsNullOrEmpty(token)) return;
-        await RtdbPatchAsync($"lobbies/{ActiveLobbyCode}/meta", new { isPrivate }, token);
+        await RtdbPatchAsync($"lobbies/{ActiveLobbyCode}/state/meta", new { isPrivate }, token);
     }
 
     public async Task SetGlobalDrawLockedAsync(bool locked)
@@ -269,7 +306,7 @@ public sealed class LobbySyncService : IDisposable
         if (!IsHost || string.IsNullOrEmpty(ActiveLobbyCode)) return;
         string? token = await _auth.GetValidIdTokenAsync();
         if (string.IsNullOrEmpty(token)) return;
-        await RtdbPatchAsync($"lobbies/{ActiveLobbyCode}/meta", new { globalDrawLocked = locked }, token);
+        await RtdbPatchAsync($"lobbies/{ActiveLobbyCode}/state/meta", new { globalDrawLocked = locked }, token);
     }
 
     public async Task SetMemberMutedAsync(string targetUid, bool muted)
@@ -278,9 +315,9 @@ public sealed class LobbySyncService : IDisposable
         string? token = await _auth.GetValidIdTokenAsync();
         if (string.IsNullOrEmpty(token)) return;
         if (muted)
-            await RtdbPutAsync($"lobbies/{ActiveLobbyCode}/muted/{targetUid}", true, token);
+            await RtdbPutAsync($"lobbies/{ActiveLobbyCode}/state/muted/{targetUid}", true, token);
         else
-            await RtdbDeleteAsync($"lobbies/{ActiveLobbyCode}/muted/{targetUid}", token);
+            await RtdbDeleteAsync($"lobbies/{ActiveLobbyCode}/state/muted/{targetUid}", token);
     }
 
     public async Task KickMemberAsync(OnlineLobbyMember member)
@@ -297,14 +334,46 @@ public sealed class LobbySyncService : IDisposable
             handle = member.Handle,
             kickedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
         }, token);
-        await RtdbDeleteAsync($"lobbies/{code}/members/{member.Uid}", token);
-        await RtdbDeleteAsync($"lobbies/{code}/invited/{member.Uid}", token);
-        await RtdbDeleteAsync($"lobbies/{code}/cursors/{member.Uid}", token);
-        await RtdbDeleteAsync($"lobbies/{code}/signals/{member.Uid}", token);
-        await RtdbDeleteAsync($"lobbies/{code}/muted/{member.Uid}", token);
+        await Task.WhenAll(
+            RtdbDeleteAsync($"lobbies/{code}/state/members/{member.Uid}", token),
+            RtdbDeleteAsync($"lobbies/{code}/invited/{member.Uid}", token),
+            RtdbDeleteAsync($"lobbies/{code}/state/cursors/{member.Uid}", token),
+            RtdbDeleteAsync($"lobbies/{code}/signals/{member.Uid}", token),
+            RtdbDeleteAsync($"lobbies/{code}/state/muted/{member.Uid}", token));
+
+        await RefreshKickedListForHostAsync();
     }
 
-    public async Task<bool> InviteFriendAsync(OnlineFriend friend)
+    public async Task RefreshKickedListForHostAsync()
+    {
+        if (!IsHost || string.IsNullOrEmpty(ActiveLobbyCode)) return;
+        string? token = await _auth.GetValidIdTokenAsync();
+        if (string.IsNullOrEmpty(token)) return;
+
+        var node = await RtdbGetAsync($"lobbies/{ActiveLobbyCode}/kicked", token);
+        var kicked = new List<OnlineKickedMember>();
+        if (node is JsonObject kObj)
+        {
+            foreach (var kv in kObj)
+            {
+                if (kv.Value is not JsonObject ko) continue;
+                kicked.Add(new OnlineKickedMember
+                {
+                    Uid = ReadStr(ko, "uid", kv.Key),
+                    DisplayName = ReadStr(ko, "displayName", kv.Key),
+                    KickedAt = ReadLong(ko, "kickedAt")
+                });
+            }
+        }
+        kicked.Sort((a, b) => b.KickedAt.CompareTo(a.KickedAt));
+        lock (_stateLock)
+        {
+            KickedMembers = kicked;
+        }
+        LobbyStateChanged?.Invoke();
+    }
+
+    public async Task<bool> InviteUserByUidAsync(string targetUid, bool sendFirestoreBanner = true)
     {
         if (!IsHost || string.IsNullOrEmpty(ActiveLobbyCode) || Meta is null || _auth.CurrentSession is null)
             return false;
@@ -314,17 +383,23 @@ public sealed class LobbySyncService : IDisposable
             return false;
 
         string code = ActiveLobbyCode;
-        // Clear any prior kick and write RTDB invite
-        await RtdbDeleteAsync($"lobbies/{code}/kicked/{friend.Uid}", token);
-        await RtdbPutAsync($"lobbies/{code}/invited/{friend.Uid}", new
+        await RtdbDeleteAsync($"lobbies/{code}/kicked/{targetUid}", token);
+        bool okRtdb = await RtdbPutAsync($"lobbies/{code}/invited/{targetUid}", new
         {
             invitedBy = _auth.CurrentSession.Uid,
             invitedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
         }, token);
 
-        // Push Firestore live invite notification so friend sees banner immediately
-        return await _auth.SendFirestoreLobbyInviteAsync(friend.Uid, code, Meta.Title);
+        await RefreshKickedListForHostAsync();
+
+        if (sendFirestoreBanner)
+            _ = await _auth.SendFirestoreLobbyInviteAsync(targetUid, code, Meta.Title);
+
+        return okRtdb;
     }
+
+    public Task<bool> InviteFriendAsync(OnlineFriend friend) =>
+        InviteUserByUidAsync(friend.Uid, sendFirestoreBanner: true);
 
     public async Task ClearStrokesByAuthorAsync(string authorUid)
     {
@@ -334,8 +409,24 @@ public sealed class LobbySyncService : IDisposable
 
         string code = ActiveLobbyCode;
         var ids = RemoteStrokes.Where(s => s.AuthorUid == authorUid).Select(s => s.Id).ToList();
-        foreach (string id in ids)
-            await RtdbDeleteAsync($"lobbies/{code}/strokes/{id}", token);
+        await Task.WhenAll(ids.Select(id => RtdbDeleteAsync($"lobbies/{code}/state/strokes/{id}", token)));
+    }
+
+    public async Task DeleteStrokeAsync(string strokeId)
+    {
+        if (string.IsNullOrEmpty(ActiveLobbyCode) || string.IsNullOrEmpty(strokeId)) return;
+        string? token = await _auth.GetValidIdTokenAsync();
+        if (string.IsNullOrEmpty(token)) return;
+        await RtdbDeleteAsync($"lobbies/{ActiveLobbyCode}/state/strokes/{strokeId}", token);
+    }
+
+    public async Task UndoLastMyStrokeAsync()
+    {
+        if (string.IsNullOrEmpty(ActiveLobbyCode) || _auth.CurrentSession is null) return;
+        string myUid = _auth.CurrentSession.Uid;
+        var last = RemoteStrokes.LastOrDefault(s => s.AuthorUid == myUid);
+        if (last is not null)
+            await DeleteStrokeAsync(last.Id);
     }
 
     public async Task ClearAllStrokesAsync()
@@ -343,14 +434,27 @@ public sealed class LobbySyncService : IDisposable
         if (!IsHost || string.IsNullOrEmpty(ActiveLobbyCode)) return;
         string? token = await _auth.GetValidIdTokenAsync();
         if (string.IsNullOrEmpty(token)) return;
-        await RtdbDeleteAsync($"lobbies/{ActiveLobbyCode}/strokes", token);
+        await RtdbDeleteAsync($"lobbies/{ActiveLobbyCode}/state/strokes", token);
     }
 
-    public async Task PublishStrokeAsync(string tool, SKColor color, float width, IReadOnlyList<SKPoint> normPoints)
+    public static string GenerateStrokeId() =>
+        $"d_{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds():x}_{RandomNumberGenerator.GetInt32(1000, 9999)}";
+
+    public Task PublishStrokeAsync(string tool, SKColor color, float width, IReadOnlyList<SKPoint> normPoints, float opacity = 1f) =>
+        PublishLiveStrokeAsync(GenerateStrokeId(), tool, color, width, normPoints, opacity);
+
+    public async Task PublishLiveStrokeAsync(
+        string strokeId,
+        string tool,
+        SKColor color,
+        float width,
+        IReadOnlyList<SKPoint> normPoints,
+        float opacity = 1f,
+        bool bypassSyncFlag = false)
     {
-        if (!SyncLocalStrokesToLobby || string.IsNullOrEmpty(ActiveLobbyCode) || _auth.CurrentSession is null)
+        if ((!SyncLocalStrokesToLobby && !bypassSyncFlag) || string.IsNullOrEmpty(ActiveLobbyCode) || _auth.CurrentSession is null)
             return;
-        if (normPoints.Count < 2)
+        if (normPoints.Count < 2 || !CanCurrentUserDraw)
             return;
 
         string? token = await _auth.GetValidIdTokenAsync();
@@ -359,18 +463,19 @@ public sealed class LobbySyncService : IDisposable
 
         // Thin to <= 850 points to stay safely under RTDB 1000-point rule
         var pts = ThinPoints(normPoints, 850);
-        string id = $"d_{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds():x}_{RandomNumberGenerator.GetInt32(1000, 9999)}";
         string hex = $"#{color.Red:X2}{color.Green:X2}{color.Blue:X2}";
-        float clampedW = Math.Clamp(width, 1f, 40f);
+        float clampedW = Math.Clamp(width, 1f, 64f);
+        float clampedOpacity = Math.Clamp(opacity, 0.05f, 1f);
 
         var payload = new
         {
-            id,
+            id = strokeId,
             authorUid = _auth.CurrentSession.Uid,
             authorName = _auth.CurrentSession.DisplayName,
             tool,
             color = hex,
             width = clampedW,
+            opacity = clampedOpacity,
             points = pts.Select(p => new
             {
                 x = Math.Clamp(p.X, 0f, 1f),
@@ -379,8 +484,267 @@ public sealed class LobbySyncService : IDisposable
             createdAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
         };
 
-        await RtdbPutAsync($"lobbies/{ActiveLobbyCode}/strokes/{id}", payload, token);
+        await RtdbPutAsync($"lobbies/{ActiveLobbyCode}/state/strokes/{strokeId}", payload, token);
     }
+
+    public async Task PublishCursorAsync(float normX, float normY)
+    {
+        if (string.IsNullOrEmpty(ActiveLobbyCode) || _auth.CurrentSession is null)
+            return;
+
+        string? token = await _auth.GetValidIdTokenAsync();
+        if (string.IsNullOrEmpty(token))
+            return;
+
+        var session = _auth.CurrentSession;
+        string colorHex = Members.FirstOrDefault(m => m.Uid == session.Uid)?.ColorHex ?? PickColorForUid(session.Uid);
+        var payload = new
+        {
+            uid = session.Uid,
+            x = Math.Clamp(normX, 0f, 1f),
+            y = Math.Clamp(normY, 0f, 1f),
+            name = session.DisplayName,
+            color = colorHex,
+            updatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+        };
+
+        await RtdbPutAsync($"lobbies/{ActiveLobbyCode}/state/cursors/{session.Uid}", payload, token);
+    }
+
+    // ──────────────────────────────────────────────────────────────────────────
+    // WebRTC Guest Signaling Bridge (used by GuestLobbyWindow's WebView2 player)
+    // ──────────────────────────────────────────────────────────────────────────
+
+    public void StartGuestSignalListener()
+    {
+        StopGuestSignalListener();
+        if (string.IsNullOrEmpty(ActiveLobbyCode) || _auth.CurrentSession is null || IsHost)
+            return;
+
+        string code = ActiveLobbyCode;
+        string uid = _auth.CurrentSession.Uid;
+        _signalCts = new CancellationTokenSource();
+        var ct = _signalCts.Token;
+        _ = Task.Run(() => RunGuestSignalSseLoopAsync(code, uid, ct), ct);
+    }
+
+    public void StopGuestSignalListener()
+    {
+        if (_signalCts is null) return;
+        try { _signalCts.Cancel(); } catch { }
+        _signalCts.Dispose();
+        _signalCts = null;
+    }
+
+    public async Task SendGuestAnswerAsync(string sdp)
+    {
+        if (string.IsNullOrEmpty(ActiveLobbyCode) || _auth.CurrentSession is null) return;
+        string? token = await _auth.GetValidIdTokenAsync();
+        if (string.IsNullOrEmpty(token)) return;
+        await RtdbPutAsync(
+            $"lobbies/{ActiveLobbyCode}/signals/{_auth.CurrentSession.Uid}/answer",
+            new { type = "answer", sdp },
+            token);
+    }
+
+    public async Task SendGuestIceAsync(string candidateJson)
+    {
+        if (string.IsNullOrEmpty(ActiveLobbyCode) || _auth.CurrentSession is null) return;
+        string? token = await _auth.GetValidIdTokenAsync();
+        if (string.IsNullOrEmpty(token)) return;
+        try
+        {
+            using var content = new StringContent(candidateJson, Encoding.UTF8, "application/json");
+            using var _ = await _http.PostAsync(
+                $"{OnlineConfig.DatabaseUrl}/lobbies/{ActiveLobbyCode}/signals/{_auth.CurrentSession.Uid}/guestIce.json?auth={Uri.EscapeDataString(token)}",
+                content);
+        }
+        catch (Exception ex)
+        {
+            CrashLogger.LogException("LobbySyncService.SendGuestIceAsync", ex);
+        }
+    }
+
+    private async Task RunGuestSignalSseLoopAsync(string code, string guestUid, CancellationToken ct)
+    {
+        string? lastOfferSdp = null;
+        var seenHostIceKeys = new HashSet<string>(StringComparer.Ordinal);
+
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                string? token = await _auth.GetValidIdTokenAsync(false, ct);
+                if (string.IsNullOrEmpty(token))
+                {
+                    await Task.Delay(2500, ct);
+                    continue;
+                }
+
+                string url = $"{OnlineConfig.DatabaseUrl}/lobbies/{Uri.EscapeDataString(code)}/signals/{Uri.EscapeDataString(guestUid)}.json?auth={Uri.EscapeDataString(token)}";
+                using var req = new HttpRequestMessage(HttpMethod.Get, url);
+                req.Headers.Accept.ParseAdd("text/event-stream");
+
+                using var resp = await _sseHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+                if (resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                {
+                    await _auth.GetValidIdTokenAsync(forceRefresh: true, ct);
+                    await Task.Delay(2000, ct);
+                    continue;
+                }
+                if (!resp.IsSuccessStatusCode)
+                {
+                    await Task.Delay(2000, ct);
+                    continue;
+                }
+
+                await using var stream = await resp.Content.ReadAsStreamAsync(ct);
+                using var reader = new StreamReader(stream, Encoding.UTF8);
+
+                string? eventName = null;
+                var dataBuf = new StringBuilder();
+
+                while (!ct.IsCancellationRequested)
+                {
+                    string? line = await ReadLineWithTimeoutAsync(reader, SseKeepAliveTimeout, ct);
+                    if (line is null)
+                        break;
+
+                    if (line.Length == 0)
+                    {
+                        if (dataBuf.Length > 0)
+                        {
+                            string payloadStr = dataBuf.ToString();
+                            dataBuf.Clear();
+
+                            if (eventName is "put" or "patch")
+                            {
+                                ProcessSignalEvent(payloadStr, ref lastOfferSdp, seenHostIceKeys);
+                            }
+                            else if (eventName is "auth_revoked" or "cancel")
+                            {
+                                await _auth.GetValidIdTokenAsync(forceRefresh: true, ct);
+                                break;
+                            }
+                        }
+                        eventName = null;
+                        continue;
+                    }
+
+                    if (line.StartsWith("event:", StringComparison.Ordinal))
+                        eventName = line[6..].Trim();
+                    else if (line.StartsWith("data:", StringComparison.Ordinal))
+                    {
+                        if (dataBuf.Length > 0) dataBuf.Append('\n');
+                        dataBuf.Append(line[5..].TrimStart());
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                CrashLogger.LogException("LobbySyncService.RunGuestSignalSseLoopAsync", ex);
+                try { await Task.Delay(2000, ct); } catch { return; }
+            }
+        }
+    }
+
+    private void ProcessSignalEvent(string jsonData, ref string? lastOfferSdp, HashSet<string> seenHostIceKeys)
+    {
+        try
+        {
+            var evt = JsonNode.Parse(jsonData)?.AsObject();
+            if (evt is null) return;
+
+            string path = evt["path"]?.GetValue<string>() ?? "/";
+            JsonNode? data = evt["data"];
+
+            if (path == "/")
+            {
+                if (data is null)
+                {
+                    lastOfferSdp = null;
+                    seenHostIceKeys.Clear();
+                    SignalCleared?.Invoke();
+                    return;
+                }
+                if (data is JsonObject rootObj)
+                {
+                    if (rootObj["offer"] is JsonObject offerObj)
+                    {
+                        string sdp = ReadStr(offerObj, "sdp");
+                        string type = ReadStr(offerObj, "type", "offer");
+                        if (!string.IsNullOrEmpty(sdp) && sdp != lastOfferSdp)
+                        {
+                            lastOfferSdp = sdp;
+                            seenHostIceKeys.Clear();
+                            SignalOfferReceived?.Invoke(type, sdp);
+                        }
+                    }
+                    else if (lastOfferSdp is not null)
+                    {
+                        lastOfferSdp = null;
+                        seenHostIceKeys.Clear();
+                        SignalCleared?.Invoke();
+                    }
+
+                    if (rootObj["hostIce"] is JsonObject iceMap)
+                    {
+                        foreach (var kv in iceMap)
+                        {
+                            if (kv.Value is JsonObject candObj && seenHostIceKeys.Add(kv.Key))
+                                SignalHostIceReceived?.Invoke(candObj.ToJsonString());
+                        }
+                    }
+                }
+            }
+            else if (path == "/offer")
+            {
+                if (data is null)
+                {
+                    lastOfferSdp = null;
+                    seenHostIceKeys.Clear();
+                    SignalCleared?.Invoke();
+                }
+                else if (data is JsonObject offerObj)
+                {
+                    string sdp = ReadStr(offerObj, "sdp");
+                    string type = ReadStr(offerObj, "type", "offer");
+                    if (!string.IsNullOrEmpty(sdp) && sdp != lastOfferSdp)
+                    {
+                        lastOfferSdp = sdp;
+                        seenHostIceKeys.Clear();
+                        SignalOfferReceived?.Invoke(type, sdp);
+                    }
+                }
+            }
+            else if (path == "/hostIce" && data is JsonObject hostIceMap)
+            {
+                foreach (var kv in hostIceMap)
+                {
+                    if (kv.Value is JsonObject candObj && seenHostIceKeys.Add(kv.Key))
+                        SignalHostIceReceived?.Invoke(candObj.ToJsonString());
+                }
+            }
+            else if (path.StartsWith("/hostIce/", StringComparison.Ordinal) && data is JsonObject singleCand)
+            {
+                string key = path["/hostIce/".Length..];
+                if (seenHostIceKeys.Add(key))
+                    SignalHostIceReceived?.Invoke(singleCand.ToJsonString());
+            }
+        }
+        catch (Exception ex)
+        {
+            CrashLogger.LogException("LobbySyncService.ProcessSignalEvent", ex);
+        }
+    }
+
+    // ──────────────────────────────────────────────────────────────────────────
+    // Main Lobby State SSE Stream (`lobbies/{code}/state.json`)
+    // ──────────────────────────────────────────────────────────────────────────
 
     private void StartListening(string code)
     {
@@ -405,18 +769,37 @@ public sealed class LobbySyncService : IDisposable
         {
             try
             {
-                string? token = await _auth.GetValidIdTokenAsync();
+                string? token = await _auth.GetValidIdTokenAsync(false, ct);
                 if (string.IsNullOrEmpty(token))
                 {
                     await Task.Delay(2500, ct);
                     continue;
                 }
 
-                string url = $"{OnlineConfig.DatabaseUrl}/lobbies/{Uri.EscapeDataString(code)}.json?auth={Uri.EscapeDataString(token)}";
+                string url = $"{OnlineConfig.DatabaseUrl}/lobbies/{Uri.EscapeDataString(code)}/state.json?auth={Uri.EscapeDataString(token)}";
                 using var req = new HttpRequestMessage(HttpMethod.Get, url);
                 req.Headers.Accept.ParseAdd("text/event-stream");
 
                 using var resp = await _sseHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+                if (resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                {
+                    // Check if guest was kicked or lobby closed vs stale JWT
+                    if (!IsHost && _auth.CurrentSession is not null)
+                    {
+                        var kicked = await RtdbGetAsync($"lobbies/{code}/kicked/{_auth.CurrentSession.Uid}", token);
+                        if (kicked is not null)
+                        {
+                            _ = DisconnectAsync(deleteIfHost: false);
+                            LobbyEndedWithNotice?.Invoke("kicked");
+                            return;
+                        }
+                    }
+
+                    await _auth.GetValidIdTokenAsync(forceRefresh: true, ct);
+                    await Task.Delay(2000, ct);
+                    continue;
+                }
+
                 if (!resp.IsSuccessStatusCode)
                 {
                     await Task.Delay(2000, ct);
@@ -427,11 +810,49 @@ public sealed class LobbySyncService : IDisposable
                 using var reader = new StreamReader(stream, Encoding.UTF8);
 
                 string? eventName = null;
+                var dataBuf = new StringBuilder();
+
                 while (!ct.IsCancellationRequested)
                 {
-                    string? line = await reader.ReadLineAsync(ct);
+                    string? line = await ReadLineWithTimeoutAsync(reader, SseKeepAliveTimeout, ct);
                     if (line is null)
                         break;
+
+                    if (line.Length == 0)
+                    {
+                        if (dataBuf.Length > 0)
+                        {
+                            string data = dataBuf.ToString();
+                            dataBuf.Clear();
+
+                            if (eventName is "put" or "patch")
+                            {
+                                ApplySseEvent(eventName, data);
+                            }
+                            else if (eventName == "auth_revoked")
+                            {
+                                await _auth.GetValidIdTokenAsync(forceRefresh: true, ct);
+                                break;
+                            }
+                            else if (eventName == "cancel")
+                            {
+                                // Permission revoked mid-stream (usually kicked or lobby closed!)
+                                if (!IsHost && _auth.CurrentSession is not null)
+                                {
+                                    var kicked = await RtdbGetAsync($"lobbies/{code}/kicked/{_auth.CurrentSession.Uid}", token);
+                                    if (kicked is not null)
+                                    {
+                                        _ = DisconnectAsync(deleteIfHost: false);
+                                        LobbyEndedWithNotice?.Invoke("kicked");
+                                        return;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                        eventName = null;
+                        continue;
+                    }
 
                     if (line.StartsWith("event:", StringComparison.Ordinal))
                     {
@@ -439,16 +860,8 @@ public sealed class LobbySyncService : IDisposable
                     }
                     else if (line.StartsWith("data:", StringComparison.Ordinal))
                     {
-                        string data = line[5..].Trim();
-                        if (eventName is "put" or "patch")
-                        {
-                            ApplySseEvent(eventName, data);
-                        }
-                        else if (eventName == "auth_revoked")
-                        {
-                            await _auth.GetValidIdTokenAsync(forceRefresh: true);
-                            break;
-                        }
+                        if (dataBuf.Length > 0) dataBuf.Append('\n');
+                        dataBuf.Append(line[5..].TrimStart());
                     }
                 }
             }
@@ -464,10 +877,24 @@ public sealed class LobbySyncService : IDisposable
         }
     }
 
+    private static async Task<string?> ReadLineWithTimeoutAsync(StreamReader reader, TimeSpan timeout, CancellationToken outerCt)
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(outerCt);
+        timeoutCts.CancelAfter(timeout);
+        try
+        {
+            return await reader.ReadLineAsync(timeoutCts.Token);
+        }
+        catch (OperationCanceledException) when (!outerCt.IsCancellationRequested)
+        {
+            // Keep-alive missed: force clean SSE reconnect
+            return null;
+        }
+    }
+
     private void ApplySseEvent(string eventName, string jsonData)
     {
         bool lobbyClosed = false;
-        bool wasKicked = false;
 
         lock (_stateLock)
         {
@@ -483,32 +910,24 @@ public sealed class LobbySyncService : IDisposable
                 {
                     if (eventName == "put")
                     {
-                        _lobbyJson = payload?.AsObject() is JsonObject obj
+                        _stateJson = payload?.AsObject() is JsonObject obj
                             ? (JsonObject)obj.DeepClone()
                             : new JsonObject();
                     }
                     else if (eventName == "patch" && payload is JsonObject patchObj)
                     {
-                        foreach (var kv in patchObj)
-                            _lobbyJson[kv.Key] = kv.Value?.DeepClone();
+                        ApplyPatchObject(_stateJson, patchObj);
                     }
                 }
                 else
                 {
-                    ApplyNodeAtPath(_lobbyJson, path, payload, isPatch: eventName == "patch");
+                    ApplyNodeAtPath(_stateJson, path, payload, isPatch: eventName == "patch");
                 }
 
                 RebuildProjectedState();
 
                 if (Meta is null)
-                {
                     lobbyClosed = true;
-                }
-                else if (!IsHost && _auth.CurrentSession is not null &&
-                         KickedMembers.Any(k => k.Uid == _auth.CurrentSession.Uid))
-                {
-                    wasKicked = true;
-                }
             }
             catch (Exception ex)
             {
@@ -523,14 +942,26 @@ public sealed class LobbySyncService : IDisposable
             return;
         }
 
-        if (wasKicked)
-        {
-            _ = DisconnectAsync(deleteIfHost: false);
-            LobbyEndedWithNotice?.Invoke("kicked");
-            return;
-        }
-
         LobbyStateChanged?.Invoke();
+    }
+
+    private static void ApplyPatchObject(JsonObject target, JsonObject patchObj)
+    {
+        foreach (var kv in patchObj)
+        {
+            if (kv.Key.Contains('/'))
+            {
+                ApplyNodeAtPath(target, "/" + kv.Key, kv.Value, isPatch: false);
+            }
+            else if (kv.Value is null)
+            {
+                target.Remove(kv.Key);
+            }
+            else
+            {
+                target[kv.Key] = kv.Value.DeepClone();
+            }
+        }
     }
 
     private static void ApplyNodeAtPath(JsonObject root, string path, JsonNode? value, bool isPatch)
@@ -560,11 +991,7 @@ public sealed class LobbySyncService : IDisposable
                 existing = new JsonObject();
                 cur[leaf] = existing;
             }
-            foreach (var kv in patchObj)
-            {
-                if (kv.Value is null) existing.Remove(kv.Key);
-                else existing[kv.Key] = kv.Value.DeepClone();
-            }
+            ApplyPatchObject(existing, patchObj);
         }
         else if (value is null)
         {
@@ -579,7 +1006,7 @@ public sealed class LobbySyncService : IDisposable
     private void RebuildProjectedState()
     {
         // Meta
-        if (_lobbyJson["meta"] is JsonObject mObj)
+        if (_stateJson["meta"] is JsonObject mObj)
         {
             Meta = new OnlineLobbyMeta
             {
@@ -600,7 +1027,7 @@ public sealed class LobbySyncService : IDisposable
 
         // Members
         var members = new List<OnlineLobbyMember>();
-        if (_lobbyJson["members"] is JsonObject memObj)
+        if (_stateJson["members"] is JsonObject memObj)
         {
             foreach (var kv in memObj)
             {
@@ -620,7 +1047,7 @@ public sealed class LobbySyncService : IDisposable
 
         // Muted
         var muted = new Dictionary<string, bool>();
-        if (_lobbyJson["muted"] is JsonObject mutObj)
+        if (_stateJson["muted"] is JsonObject mutObj)
         {
             foreach (var kv in mutObj)
             {
@@ -630,26 +1057,9 @@ public sealed class LobbySyncService : IDisposable
         }
         MutedMap = muted;
 
-        // Kicked
-        var kicked = new List<OnlineKickedMember>();
-        if (_lobbyJson["kicked"] is JsonObject kObj)
-        {
-            foreach (var kv in kObj)
-            {
-                if (kv.Value is not JsonObject ko) continue;
-                kicked.Add(new OnlineKickedMember
-                {
-                    Uid = ReadStr(ko, "uid", kv.Key),
-                    DisplayName = ReadStr(ko, "displayName", kv.Key),
-                    KickedAt = ReadLong(ko, "kickedAt")
-                });
-            }
-        }
-        KickedMembers = kicked;
-
         // Strokes
         var strokes = new List<OnlineStroke>();
-        if (_lobbyJson["strokes"] is JsonObject sObj)
+        if (_stateJson["strokes"] is JsonObject sObj)
         {
             foreach (var kv in sObj)
             {
@@ -674,15 +1084,18 @@ public sealed class LobbySyncService : IDisposable
 
                 if (pts.Count < 2) continue;
                 string colHex = ReadStr(so, "color", "#60CDFF");
+                string toolName = ReadStr(so, "tool", "pen");
+                float defaultOpacity = toolName == "highlighter" ? 0.36f : 1f;
                 strokes.Add(new OnlineStroke
                 {
                     Id = ReadStr(so, "id", kv.Key),
                     AuthorUid = ReadStr(so, "authorUid"),
                     AuthorName = ReadStr(so, "authorName"),
-                    Tool = ReadStr(so, "tool", "pen"),
+                    Tool = toolName,
                     ColorHex = colHex,
                     Color = ParseHexColor(colHex),
-                    Width = Math.Clamp(ReadFloat(so, "width", 4f), 1f, 40f),
+                    Width = Math.Clamp(ReadFloat(so, "width", 4f), 1f, 64f),
+                    Opacity = Math.Clamp(ReadFloat(so, "opacity", defaultOpacity), 0.05f, 1f),
                     Points = pts,
                     CreatedAt = ReadLong(so, "createdAt")
                 });
@@ -695,7 +1108,7 @@ public sealed class LobbySyncService : IDisposable
         var cursors = new List<OnlineRemoteCursor>();
         long cutoff = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 12000;
         string? myUid = _auth.CurrentSession?.Uid;
-        if (_lobbyJson["cursors"] is JsonObject cObj)
+        if (_stateJson["cursors"] is JsonObject cObj)
         {
             foreach (var kv in cObj)
             {
@@ -858,24 +1271,33 @@ public sealed class LobbySyncService : IDisposable
         // Sort Primary monitor first
         rawRects.Sort((a, b) => b.IsPrimary.CompareTo(a.IsPrimary));
 
-        double overlayLeft = overlayWindow.Left;
-        double overlayTop = overlayWindow.Top;
-        var source = PresentationSource.FromVisual(overlayWindow);
-        double dipScaleX = source?.CompositionTarget?.TransformFromDevice.M11 ?? 1.0;
-        double dipScaleY = source?.CompositionTarget?.TransformFromDevice.M22 ?? 1.0;
-
+        // Convert physical screen coordinates into overlayWindow's own WPF DIP space via PointFromScreen
+        // so negative multi-monitor coordinates and mixed-DPI scaling stay aligned!
         for (int i = 0; i < rawRects.Count; i++)
         {
             var r = rawRects[i].Rect;
             int pxW = r.Right - r.Left;
             int pxH = r.Bottom - r.Top;
-            float lx = (float)(r.Left * dipScaleX - overlayLeft);
-            float ly = (float)(r.Top * dipScaleY - overlayTop);
-            float lw = (float)(pxW * dipScaleX);
-            float lh = (float)(pxH * dipScaleY);
+
+            SKRect bounds;
+            try
+            {
+                var tl = overlayWindow.PointFromScreen(new Point(r.Left, r.Top));
+                var br = overlayWindow.PointFromScreen(new Point(r.Right, r.Bottom));
+                bounds = new SKRect((float)tl.X, (float)tl.Y, (float)br.X, (float)br.Y);
+            }
+            catch
+            {
+                var source = PresentationSource.FromVisual(overlayWindow);
+                double dipScaleX = source?.CompositionTarget?.TransformFromDevice.M11 ?? 1.0;
+                double dipScaleY = source?.CompositionTarget?.TransformFromDevice.M22 ?? 1.0;
+                float lx = (float)(r.Left * dipScaleX - overlayWindow.Left);
+                float ly = (float)(r.Top * dipScaleY - overlayWindow.Top);
+                bounds = new SKRect(lx, ly, lx + (float)(pxW * dipScaleX), ly + (float)(pxH * dipScaleY));
+            }
 
             string tag = rawRects[i].IsPrimary ? $"Monitor {i + 1} · Primary ({pxW}×{pxH})" : $"Monitor {i + 1} ({pxW}×{pxH})";
-            list.Add(new OnlineTargetMonitor(i, tag, new SKRect(lx, ly, lx + lw, ly + lh)));
+            list.Add(new OnlineTargetMonitor(i, tag, bounds));
         }
 
         if (list.Count == 0)
@@ -889,16 +1311,41 @@ public sealed class LobbySyncService : IDisposable
         return list;
     }
 
+    public void InvalidateMonitorCache()
+    {
+        lock (_stateLock)
+        {
+            _cachedMonitors = null;
+        }
+    }
+
     public SKRect ResolveTargetBounds(Window overlayWindow)
     {
-        var monitors = EnumerateTargetMonitors(overlayWindow);
+        IntPtr hwnd = new System.Windows.Interop.WindowInteropHelper(overlayWindow).Handle;
+        List<OnlineTargetMonitor>? monitors;
+        lock (_stateLock)
+        {
+            if (_cachedMonitors is null || _cachedOverlayHwnd != hwnd)
+            {
+                _cachedMonitors = EnumerateTargetMonitors(overlayWindow);
+                _cachedOverlayHwnd = hwnd;
+            }
+            monitors = _cachedMonitors;
+        }
+
         int idx = Math.Clamp(TargetMonitorIndex, 0, monitors.Count - 1);
         return monitors[idx].LogicalBounds;
     }
 
     public void Dispose()
     {
+        if (_displayHooked)
+        {
+            SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+            _displayHooked = false;
+        }
         StopListening();
+        StopGuestSignalListener();
         _http.Dispose();
         _sseHttp.Dispose();
     }

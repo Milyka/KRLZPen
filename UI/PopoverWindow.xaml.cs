@@ -25,6 +25,7 @@ public partial class PopoverWindow : Window
     private bool _openedBelow = true;
     private int _animationGeneration;
     private bool _isClosingAnimated;
+    private uint? _lastAffinity;
 
     public IntPtr Handle => _hwnd;
     public string? ActivePopoverKey { get; private set; }
@@ -95,12 +96,34 @@ public partial class PopoverWindow : Window
 
     private bool IsMouseOverTextBox()
     {
-        var hit = Mouse.DirectlyOver as DependencyObject;
+        DependencyObject? hit = null;
+
+        // Accurate hit-test from live screen cursor so first click from external apps activates TextBox immediately
+        if (NativeMethods.GetCursorPos(out var curPhys) && PresentationSource.FromVisual(this) is not null)
+        {
+            try
+            {
+                Point localPt = PointFromScreen(new Point(curPhys.X, curPhys.Y));
+                var result = VisualTreeHelper.HitTest(this, localPt);
+                hit = result?.VisualHit;
+            }
+            catch
+            {
+                hit = null;
+            }
+        }
+
+        hit ??= Mouse.DirectlyOver as DependencyObject;
+
         while (hit is not null)
         {
             if (hit is TextBox or PasswordBox or ComboBox or ComboBoxItem)
                 return true;
-            hit = VisualTreeHelper.GetParent(hit);
+
+            if (hit is Visual or System.Windows.Media.Media3D.Visual3D)
+                hit = VisualTreeHelper.GetParent(hit);
+            else
+                hit = LogicalTreeHelper.GetParent(hit);
         }
         return false;
     }
@@ -113,6 +136,9 @@ public partial class PopoverWindow : Window
         uint affinity = _state.IsObsStealthEnabled
             ? NativeMethods.WDA_EXCLUDEFROMCAPTURE
             : NativeMethods.WDA_NONE;
+        if (_lastAffinity == affinity)
+            return;
+        _lastAffinity = affinity;
         NativeMethods.SetWindowDisplayAffinity(_hwnd, affinity);
     }
 
@@ -170,6 +196,7 @@ public partial class PopoverWindow : Window
         if (!IsVisible)
         {
             _isClosingAnimated = false;
+            PopoverHost.Content = null;
             return;
         }
 
@@ -180,6 +207,7 @@ public partial class PopoverWindow : Window
         {
             _isClosingAnimated = false;
             PopoverAnimator.CancelAll(PopoverHost, HostScale, HostTranslate);
+            PopoverHost.Content = null;
             Hide();
             return;
         }
@@ -191,6 +219,7 @@ public partial class PopoverWindow : Window
                 return;
 
             _isClosingAnimated = false;
+            PopoverHost.Content = null;
             if (IsVisible)
                 Hide();
         });

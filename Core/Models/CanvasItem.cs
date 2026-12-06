@@ -1016,8 +1016,12 @@ public sealed class BlurRedactItem : CanvasItem
         BrushPoints.Clear();
         BrushPoints.AddRange(snap.BrushPoints);
 
-        // If undoing/redoing out of SolidBar back to Pixelate/FrostedBlur/Freehand, immediately restore the processed bitmap
-        if (Mode != RedactMode.SolidBar && _redactedBitmap is null && _rawCaptureBitmap is not null)
+        // Always regenerate processed bitmap on Undo/Redo if Mode, Strength, or FreehandEffect changed
+        if (Mode == RedactMode.SolidBar)
+        {
+            RedactedBitmap = null;
+        }
+        else if (_rawCaptureBitmap is not null)
         {
             RedactedBitmap = ScreenCaptureService.CreateProcessedRedactBitmap(
                 _rawCaptureBitmap,
@@ -1262,4 +1266,67 @@ public sealed class TextCalloutItem : CanvasItem
         float LineHeightMultiplier,
         float BackgroundOpacity,
         float CornerRadius);
+}
+
+/// <summary>
+/// User-created custom shape or pixel-art / image stamp placed onto the canvas.
+/// Supports crisp Nearest-Neighbor scaling for pixel-art, smooth scaling for photos/PNGs,
+/// optional color-tinting to match Color 1, rotation, flip, resize, and Undo/Redo.
+/// </summary>
+public sealed class CustomStampItem : CanvasItem
+{
+    public string StampId { get; set; } = string.Empty;
+    public SKRect Rect { get; set; }
+    public bool IsPixelArt { get; set; }
+    public bool TintWithBrushColor { get; set; }
+
+    public override SKRect GetBounds() => Rect.Standardized;
+
+    public override void Translate(float dx, float dy)
+    {
+        Rect = new SKRect(Rect.Left + dx, Rect.Top + dy, Rect.Right + dx, Rect.Bottom + dy);
+    }
+
+    public override void ResizeToBounds(SKRect originalBounds, SKRect targetBounds)
+    {
+        Rect = new SKRect(
+            targetBounds.Left,
+            targetBounds.Top,
+            Math.Max(targetBounds.Left + 12f, targetBounds.Right),
+            Math.Max(targetBounds.Top + 12f, targetBounds.Bottom));
+    }
+
+    public override object CaptureSnapshot() =>
+        new CustomStampSnapshot(
+            Color, FillColor, StrokeWidth, Opacity, RotationDegrees, FlipHorizontal, FlipVertical,
+            StampId, Rect, IsPixelArt, TintWithBrushColor);
+
+    public override void RestoreSnapshot(object snapshot)
+    {
+        var snap = (CustomStampSnapshot)snapshot;
+        Color = snap.Color;
+        FillColor = snap.FillColor;
+        StrokeWidth = snap.StrokeWidth;
+        Opacity = snap.Opacity;
+        RotationDegrees = snap.RotationDegrees;
+        FlipHorizontal = snap.FlipHorizontal;
+        FlipVertical = snap.FlipVertical;
+        StampId = snap.StampId;
+        Rect = snap.Rect;
+        IsPixelArt = snap.IsPixelArt;
+        TintWithBrushColor = snap.TintWithBrushColor;
+    }
+
+    private sealed record CustomStampSnapshot(
+        SKColor Color,
+        SKColor FillColor,
+        float StrokeWidth,
+        byte Opacity,
+        double RotationDegrees,
+        bool FlipHorizontal,
+        bool FlipVertical,
+        string StampId,
+        SKRect Rect,
+        bool IsPixelArt,
+        bool TintWithBrushColor);
 }

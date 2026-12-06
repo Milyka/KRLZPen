@@ -30,6 +30,7 @@ public partial class SideSlidersWindow : Window
     private NativeMethods.POINT _dragStartCursorPhys;
     private int _windowStartLeftPhys;
     private int _windowStartTopPhys;
+    private uint? _lastAffinity;
 
     public IntPtr Handle => _hwnd;
 
@@ -43,6 +44,29 @@ public partial class SideSlidersWindow : Window
         Closed += OnWindowClosed;
         _state.PropertyChanged += OnStatePropertyChanged;
         L.LanguageChanged += OnLanguageChanged;
+
+        SizeSlider.LostMouseCapture += (_, _) =>
+        {
+            if (_isDraggingSize)
+            {
+                _isDraggingSize = false;
+                LiveBadgePopup.IsOpen = false;
+                _overlayWindow.CommitLiveStyleAdjustment();
+            }
+        };
+        OpacitySlider.LostMouseCapture += (_, _) =>
+        {
+            if (_isDraggingOpacity)
+            {
+                _isDraggingOpacity = false;
+                LiveBadgePopup.IsOpen = false;
+                _overlayWindow.CommitLiveStyleAdjustment();
+            }
+        };
+        SizeSlider.MouseLeave += (_, _) => { if (!_isDraggingSize) LiveBadgePopup.IsOpen = false; };
+        OpacitySlider.MouseLeave += (_, _) => { if (!_isDraggingOpacity) LiveBadgePopup.IsOpen = false; };
+        DragGrip.LostMouseCapture += (_, _) => _isDraggingWindow = false;
+        IsVisibleChanged += (_, _) => { if (!IsVisible) LiveBadgePopup.IsOpen = false; };
 
         SyncFromState();
         RefreshLocalizedTooltips();
@@ -146,6 +170,9 @@ public partial class SideSlidersWindow : Window
         uint affinity = _state.IsObsStealthEnabled
             ? NativeMethods.WDA_EXCLUDEFROMCAPTURE
             : NativeMethods.WDA_NONE;
+        if (_lastAffinity == affinity)
+            return;
+        _lastAffinity = affinity;
         NativeMethods.SetWindowDisplayAffinity(_hwnd, affinity);
     }
 
@@ -153,12 +180,23 @@ public partial class SideSlidersWindow : Window
     {
         var workArea = NativeMethods.GetMonitorWorkAreaDip(dock);
         double myW = ActualWidth > 1 ? ActualWidth : Width;
-        if (dock.Left < workArea.Left + workArea.Width * 0.5)
-            Left = dock.Left + dock.ActualWidth + 8;
-        else
-            Left = dock.Left - myW - 8;
+        if (_state.IsToolbarVertical)
+        {
+            if (dock.Left < workArea.Left + workArea.Width * 0.5)
+                Left = dock.Left + dock.ActualWidth + 8;
+            else
+                Left = dock.Left - myW - 8;
 
-        Top = dock.Top + Math.Max(0, (dock.ActualHeight - Height) * 0.5);
+            Top = dock.Top + Math.Max(0, (dock.ActualHeight - Height) * 0.5);
+        }
+        else
+        {
+            // Horizontal dock: snap cleanly to left or right screen edge vertically centered, avoiding overlap
+            Left = workArea.Left + 10;
+            Top = dock.Top + dock.ActualHeight + 10;
+            if (Top + Height > workArea.Bottom - 6)
+                Top = Math.Max(workArea.Top + 10, dock.Top - Height - 10);
+        }
         ClampToMonitorWorkArea();
     }
 
@@ -195,6 +233,9 @@ public partial class SideSlidersWindow : Window
 
     private void OnStatePropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (e.PropertyName is not (nameof(AppState.StrokeWidth) or nameof(AppState.StrokeOpacity) or nameof(AppState.ActiveTool) or nameof(AppState.ActiveBrush)))
+            return;
+
         if (!Dispatcher.CheckAccess())
         {
             Dispatcher.BeginInvoke(SyncFromState);

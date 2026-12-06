@@ -14,6 +14,8 @@ namespace KRLZPen;
 
 public partial class App : Application
 {
+    private readonly CancellationTokenSource _shutdownCts = new();
+
     private AppState? _state;
     private LayerManager? _layerManager;
     private ScreenCaptureService? _screenCapture;
@@ -25,8 +27,13 @@ public partial class App : Application
     private SideSlidersWindow? _sideSlidersWindow;
     private ToolbarWindow? _toolbarWindow;
     private AuthorSignatureWindow? _authorSignatureWindow;
+    private SettingsHubWindow? _settingsHubWindow;
+    private GuestLobbyWindow? _guestLobbyWindow;
     private OnlineAuthService? _onlineAuth;
     private LobbySyncService? _lobbySync;
+
+    private bool _lastGamingSafeMode;
+    private bool _wasToolbarVisibleBeforeGuest = true;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -54,8 +61,21 @@ public partial class App : Application
 
         _popoverWindow = new PopoverWindow(_state);
         _sideSlidersWindow = new SideSlidersWindow(_state, _overlayWindow);
-        _toolbarWindow = new ToolbarWindow(_state, _layerManager, _overlayWindow, _popoverWindow, _sideSlidersWindow, loadedSettings.ToolbarLeft, loadedSettings.ToolbarTop, SaveCurrentSettings, _onlineAuth, _lobbySync);
-        _ = _onlineAuth.TryRestoreSessionAsync();
+        _toolbarWindow = new ToolbarWindow(
+            _state,
+            _layerManager,
+            _overlayWindow,
+            _popoverWindow,
+            _sideSlidersWindow,
+            loadedSettings.ToolbarLeft,
+            loadedSettings.ToolbarTop,
+            SaveCurrentSettings,
+            _onlineAuth,
+            _lobbySync,
+            OpenSettingsHub,
+            EnterGuestLobbyMode);
+
+        _ = _onlineAuth.TryRestoreSessionAsync(_shutdownCts.Token);
 
         _overlayWindow.CanvasInteractionStarted += () => _toolbarWindow.ClosePopover(immediate: true);
 
@@ -70,17 +90,25 @@ public partial class App : Application
         _popoverWindow.SourceInitialized += (_, _) => _windowTracker.IgnoreHandle(_popoverWindow.Handle);
         _sideSlidersWindow.SourceInitialized += (_, _) => _windowTracker.IgnoreHandle(_sideSlidersWindow.Handle);
         _windowTracker.ActiveWindowChanged += OnExternalWindowChanged;
-        _windowTracker.Start();
 
-        _hotkeyManager.Attach(_overlayWindow.Handle);
+        // Start global WinEventHook LAZILY only if Window-Pin is actually enabled (zero game overhead when off!)
+        if (_state.IsWindowPinEnabled)
+            _windowTracker.Start();
+
+        _lastGamingSafeMode = _state.IsGamingSafeModeEnabled;
+        _hotkeyManager.Attach(_overlayWindow.Handle, _state.KeyBindings, _state.IsGamingSafeModeEnabled);
         _hotkeyManager.HotkeyPressed += OnGlobalHotkeyPressed;
         _hotkeyManager.SetEscapeCaptureEnabled(_state.IsOverlayInteractive);
 
+        _state.KeyBindings.BindingsChanged += OnKeyBindingsChanged;
         _state.StateVisualChanged += OnStateVisualChanged;
 
+        _trayIcon.IsGamingSafeModeEnabled = _state.IsGamingSafeModeEnabled;
         _trayIcon.Attach(_overlayWindow.Handle);
         _trayIcon.ToggleToolbarRequested += ToggleToolbarVisibility;
         _trayIcon.ToggleDrawModeRequested += () => _state.IsDrawMode = !_state.IsDrawMode;
+        _trayIcon.ToggleGamingSafeModeRequested += ToggleGamingSafeMode;
+        _trayIcon.OpenSettingsRequested += () => OpenSettingsHub(SettingsHubWindow.HubTab.General);
         _trayIcon.ToggleSpotlightRequested += () => _state.IsSpotlightActive = !_state.IsSpotlightActive;
         _trayIcon.ToggleZoomRequested += () => _state.IsZoomActive = !_state.IsZoomActive;
         _trayIcon.ClearLayerRequested += () => _layerManager.ClearActiveLayer();
@@ -89,6 +117,127 @@ public partial class App : Application
         L.LanguageChanged += OnLanguageChanged;
         SystemParameters.StaticPropertyChanged += OnSystemParametersChanged;
         OnStateVisualChanged();
+    }
+
+    private void OnKeyBindingsChanged()
+    {
+        if (_state is null || _hotkeyManager is null) return;
+        _hotkeyManager.ApplyBindings(_state.KeyBindings, _state.IsGamingSafeModeEnabled);
+        SaveCurrentSettings();
+    }
+
+    private void ToggleGamingSafeMode()
+    {
+        if (_state is null) return;
+        _state.IsGamingSafeModeEnabled = !_state.IsGamingSafeModeEnabled;
+        SaveCurrentSettings();
+    }
+
+    public void OpenSettingsHub(SettingsHubWindow.HubTab tab = SettingsHubWindow.HubTab.General)
+    {
+        if (_state is null) return;
+
+        _toolbarWindow?.ClosePopover(immediate: true);
+
+        if (_settingsHubWindow is { IsLoaded: true })
+        {
+            _settingsHubWindow.SelectTab(tab);
+            if (_settingsHubWindow.WindowState == WindowState.Minimized)
+                _settingsHubWindow.WindowState = WindowState.Normal;
+            _settingsHubWindow.Activate();
+            return;
+        }
+
+        var win = new SettingsHubWindow(
+            _state,
+            onSettingsChanged: () =>
+            {
+                SaveCurrentSettings();
+                _toolbarWindow?.RefreshThemeBackdrop();
+                _toolbarWindow?.ApplyObsStealth();
+                _toolbarWindow?.RefreshVisualStates();
+                OnStateVisualChanged();
+            },
+            onSelectCustomStamp: _ =>
+            {
+                _toolbarWindow?.RefreshVisualStates();
+            },
+            initialTab: tab);
+
+        win.SourceInitialized += (_, _) => _windowTracker?.IgnoreHandle(win.Handle);
+        win.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(_settingsHubWindow, win))
+                _settingsHubWindow = null;
+        };
+        _settingsHubWindow = win;
+        win.Show();
+        win.Activate();
+    }
+
+    /// <summary>
+    /// Enters Guest Lobby Mode (v1.2.0 requirement #5):
+    /// Hides the desktop OverlayWindow, ToolbarWindow, SideSlidersWindow, and Popovers,
+    /// and opens the dedicated GuestLobbyWindow with left sliders, center shared screen,
+    /// right drawing tools, and bottom-right "Leave Lobby" button.
+    /// </summary>
+    public void EnterGuestLobbyMode()
+    {
+        if (_state is null || _onlineAuth is null || _lobbySync is null || !_lobbySync.IsGuest)
+            return;
+
+        if (_guestLobbyWindow is { IsLoaded: true })
+        {
+            _guestLobbyWindow.Activate();
+            return;
+        }
+
+        _wasToolbarVisibleBeforeGuest = _toolbarWindow?.IsVisible ?? true;
+        _popoverWindow?.HidePopover(immediate: true);
+        _sideSlidersWindow?.Hide();
+        _toolbarWindow?.Hide();
+        _overlayWindow?.Hide();
+
+        var guestWin = new GuestLobbyWindow(_state, _onlineAuth, _lobbySync, ExitGuestLobbyMode);
+        _guestLobbyWindow = guestWin;
+        guestWin.Show();
+        guestWin.Activate();
+    }
+
+    /// <summary>
+    /// Restores the normal desktop OverlayWindow + floating ToolbarWindow + SideSlidersWindow
+    /// immediately after the guest leaves the lobby or the host closes it.
+    /// </summary>
+    private void ExitGuestLobbyMode(string? notice)
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(() => ExitGuestLobbyMode(notice));
+            return;
+        }
+
+        _guestLobbyWindow = null;
+
+        if (_overlayWindow is not null && !_shutdownCts.IsCancellationRequested)
+        {
+            _overlayWindow.Show();
+            _overlayWindow.SyncVirtualScreenBounds();
+        }
+
+        if (_toolbarWindow is not null && !_shutdownCts.IsCancellationRequested)
+        {
+            if (_wasToolbarVisibleBeforeGuest)
+                _toolbarWindow.Show();
+            _toolbarWindow.ClampToMonitorWorkArea();
+            _toolbarWindow.SyncSideSlidersVisibility();
+            _toolbarWindow.RefreshVisualStates();
+        }
+
+        if (!string.IsNullOrEmpty(notice) && _overlayWindow is not null)
+        {
+            string key = notice == "kicked" ? "online.toast_kicked" : "online.toast_closed";
+            _overlayWindow.ShowToast(L.T(key), 3.0);
+        }
     }
 
     private void OnLanguageChanged()
@@ -148,7 +297,24 @@ public partial class App : Application
         if (_state is null || _hotkeyManager is null || _trayIcon is null)
             return;
 
-        _hotkeyManager.SetEscapeCaptureEnabled(_state.IsOverlayInteractive);
+        // Sync lazy WindowTracker hooks (ZERO global hooks when Window-Pin is OFF!)
+        if (_windowTracker is not null)
+        {
+            if (_state.IsWindowPinEnabled && !_windowTracker.IsRunning)
+                _windowTracker.Start();
+            else if (!_state.IsWindowPinEnabled && _windowTracker.IsRunning)
+                _windowTracker.Stop();
+        }
+
+        // Re-apply global hotkeys whenever Gaming Safe Mode toggles
+        if (_lastGamingSafeMode != _state.IsGamingSafeModeEnabled)
+        {
+            _lastGamingSafeMode = _state.IsGamingSafeModeEnabled;
+            _hotkeyManager.ApplyBindings(_state.KeyBindings, _state.IsGamingSafeModeEnabled);
+        }
+
+        _trayIcon.IsGamingSafeModeEnabled = _state.IsGamingSafeModeEnabled;
+        _hotkeyManager.SetEscapeCaptureEnabled(_state.IsOverlayInteractive && _guestLobbyWindow is null);
 
         string mode = _state.IsDrawMode ? L.T("tray.mode_draw") : L.T("tray.mode_pass");
         string label = _state.IsWindowPinEnabled ? _state.PinnedWindowLabel : L.T("common.global");
@@ -166,11 +332,29 @@ public partial class App : Application
         if (_state is null || _layerManager is null || _overlayWindow is null || _toolbarWindow is null)
             return;
 
+        // Don't hijack focus from GuestLobbyWindow with desktop overlay hotkeys
+        if (_guestLobbyWindow is { IsVisible: true })
+            return;
+
         switch (action)
         {
             case HotkeyAction.ToggleDrawMode:
                 _toolbarWindow.ClosePopover();
                 _state.IsDrawMode = !_state.IsDrawMode;
+                break;
+
+            case HotkeyAction.ToggleHideDrawings:
+                _state.IsDrawingsHidden = !_state.IsDrawingsHidden;
+                _overlayWindow.RequestRedraw();
+                break;
+
+            case HotkeyAction.ToggleGamingSafeMode:
+                ToggleGamingSafeMode();
+                _overlayWindow.ShowToast(
+                    _state.IsGamingSafeModeEnabled
+                        ? (L.IsRussian ? "🎮 Игровой режим ВКЛ — мышь защищена" : "🎮 Gaming Safe Mode ON — focus protected")
+                        : (L.IsRussian ? "Игровой режим ВЫКЛ" : "Gaming Safe Mode OFF"),
+                    2.0);
                 break;
 
             case HotkeyAction.ToolSelect:
@@ -281,7 +465,7 @@ public partial class App : Application
 
     public void ToggleToolbarVisibility()
     {
-        if (_toolbarWindow is null)
+        if (_toolbarWindow is null || _guestLobbyWindow is { IsVisible: true })
             return;
 
         if (_toolbarWindow.IsVisible)
@@ -301,10 +485,34 @@ public partial class App : Application
     protected override void OnExit(ExitEventArgs e)
     {
         SaveCurrentSettings();
+        _shutdownCts.Cancel();
+
         L.LanguageChanged -= OnLanguageChanged;
         SystemParameters.StaticPropertyChanged -= OnSystemParametersChanged;
         if (_state is not null)
+        {
             _state.StateVisualChanged -= OnStateVisualChanged;
+            _state.KeyBindings.BindingsChanged -= OnKeyBindingsChanged;
+        }
+
+        // Best-effort graceful disconnect so hosted lobbies & guest cursors don't orphan in RTDB
+        if (_lobbySync is { IsConnected: true })
+        {
+            try
+            {
+                _lobbySync.DisconnectAsync(deleteIfHost: _lobbySync.IsHost).Wait(TimeSpan.FromMilliseconds(1500));
+            }
+            catch { }
+        }
+
+        // Close all UI windows BEFORE disposing backing services!
+        try { _guestLobbyWindow?.Close(); } catch { }
+        try { _settingsHubWindow?.Close(); } catch { }
+        try { _authorSignatureWindow?.Close(); } catch { }
+        try { _sideSlidersWindow?.Close(); } catch { }
+        try { _popoverWindow?.Close(); } catch { }
+        try { _toolbarWindow?.Close(); } catch { }
+        try { _overlayWindow?.Close(); } catch { }
 
         _trayIcon?.Dispose();
         _hotkeyManager?.Dispose();
@@ -313,11 +521,7 @@ public partial class App : Application
         _layerManager?.Dispose();
         _lobbySync?.Dispose();
         _onlineAuth?.Dispose();
-        _authorSignatureWindow?.Close();
-        _sideSlidersWindow?.Close();
-        _popoverWindow?.Close();
-        _toolbarWindow?.Close();
-        _overlayWindow?.Close();
+        _shutdownCts.Dispose();
         base.OnExit(e);
     }
 }

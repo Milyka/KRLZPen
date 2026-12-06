@@ -249,6 +249,15 @@ public sealed class ColorPopoverView : StackPanel
             FontSize = 12
         };
         _hexBox.TextChanged += OnHexTextChanged;
+        _hexBox.LostFocus += (_, _) => ApplyHexInput(allowShortHex: true);
+        _hexBox.KeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Enter)
+            {
+                ApplyHexInput(allowShortHex: true);
+                e.Handled = true;
+            }
+        };
         hexRow.Children.Add(_hexBox);
 
         _moreColorsPanel.Children.Add(_svCanvasBorder);
@@ -514,7 +523,19 @@ public sealed class ColorPopoverView : StackPanel
         if (_suppressHexChange)
             return;
 
-        if (ColorPaletteData.TryParseHex(_hexBox.Text, out var parsed))
+        // Only auto-apply full 6-digit hex mid-typing so typing "#FF3B5C" doesn't hijack at "#FF3"!
+        string trimmed = (_hexBox.Text ?? string.Empty).Trim().TrimStart('#');
+        if (trimmed.Length == 6)
+            ApplyHexInput(allowShortHex: false);
+    }
+
+    private void ApplyHexInput(bool allowShortHex)
+    {
+        string trimmed = (_hexBox.Text ?? string.Empty).Trim().TrimStart('#');
+        if (!allowShortHex && trimmed.Length != 6)
+            return;
+
+        if (ColorPaletteData.TryParseHex(_hexBox.Text ?? string.Empty, out var parsed))
         {
             (_hue, _sat, _val) = ColorPaletteData.ToHsv(parsed);
             if (_state.ActiveColorSlot == ColorSlot.Secondary)

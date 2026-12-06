@@ -153,6 +153,7 @@ public static class HitTestService
                 ? SKRect.Inflate(mark.GetBounds(), 5f, 5f).Contains(localPt)
                 : Distance(localPt, mark.Center) <= mark.Radius + 6f,
             BlurRedactItem redact => HitTestRedact(redact, localPt),
+            CustomStampItem custom => SKRect.Inflate(custom.GetBounds(), 4f, 4f).Contains(localPt),
             _ => false
         };
     }

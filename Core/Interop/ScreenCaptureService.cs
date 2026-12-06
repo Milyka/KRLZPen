@@ -226,8 +226,21 @@ public sealed class ScreenCaptureService : IDisposable
         if (pngBytes is not null && pngBytes.Length > 0)
             dataObj.SetData("PNG", new MemoryStream(pngBytes, writable: false));
 
-        Clipboard.SetDataObject(dataObj, copy: true);
-        return true;
+        // Retry clipboard lock briefly because other apps / clipboard managers can hold it momentarily
+        for (int attempt = 0; attempt < 6; attempt++)
+        {
+            try
+            {
+                Clipboard.SetDataObject(dataObj, copy: true);
+                return true;
+            }
+            catch (COMException) when (attempt < 5)
+            {
+                Thread.Sleep(25);
+            }
+        }
+
+        return false;
     }
 
     /// <summary>

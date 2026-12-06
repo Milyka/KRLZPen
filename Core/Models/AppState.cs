@@ -172,6 +172,12 @@ public sealed class AppState : INotifyPropertyChanged
     private bool _hasSelection;
     private bool _isSelectedItemText;
     private bool _isToolbarVertical = true;
+    private bool _isGamingSafeModeEnabled;
+    private bool _isCompactDockEnabled;
+    private bool _isDrawingsHidden;
+    private string? _selectedCustomStampId;
+
+    public KeyBindingConfig KeyBindings { get; } = KeyBindingConfig.CreateDefault();
 
     public event PropertyChangedEventHandler? PropertyChanged;
     public event Action? StateVisualChanged;
@@ -1141,6 +1147,30 @@ public sealed class AppState : INotifyPropertyChanged
     {
         get => _isToolbarVertical;
         set => SetField(ref _isToolbarVertical, value);
+    }
+
+    public bool IsGamingSafeModeEnabled
+    {
+        get => _isGamingSafeModeEnabled;
+        set { if (SetField(ref _isGamingSafeModeEnabled, value)) StateVisualChanged?.Invoke(); }
+    }
+
+    public bool IsCompactDockEnabled
+    {
+        get => _isCompactDockEnabled;
+        set { if (SetField(ref _isCompactDockEnabled, value)) StateVisualChanged?.Invoke(); }
+    }
+
+    public bool IsDrawingsHidden
+    {
+        get => _isDrawingsHidden;
+        set { if (SetField(ref _isDrawingsHidden, value)) StateVisualChanged?.Invoke(); }
+    }
+
+    public string? SelectedCustomStampId
+    {
+        get => _selectedCustomStampId;
+        set => SetField(ref _selectedCustomStampId, value);
     }
 
     public double SettingsScrollOffset { get; set; }

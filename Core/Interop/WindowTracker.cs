@@ -3,6 +3,7 @@ namespace KRLZPen.Core.Interop;
 /// <summary>
 /// Tracks the active external foreground window via Win32 SetWinEventHook,
 /// explicitly ignoring KRLZ Pen's own OverlayWindow and ToolbarWindow handles.
+/// Hooks are installed lazily ONLY when Window-Pin is active so zero global hooks run during gaming.
 /// </summary>
 public sealed class WindowTracker : IDisposable
 {
@@ -14,6 +15,8 @@ public sealed class WindowTracker : IDisposable
     private IntPtr _nameChangeHook;
     private IntPtr _currentExternalHwnd;
     private bool _disposed;
+
+    public bool IsRunning => _foregroundHook != IntPtr.Zero;
 
     public event Action<IntPtr, string>? ActiveWindowChanged;
 
@@ -31,7 +34,7 @@ public sealed class WindowTracker : IDisposable
 
     public void Start()
     {
-        if (_foregroundHook != IntPtr.Zero)
+        if (_disposed || _foregroundHook != IntPtr.Zero)
             return;
 
         _foregroundHook = NativeMethods.SetWinEventHook(
@@ -59,6 +62,21 @@ public sealed class WindowTracker : IDisposable
             _currentExternalHwnd = current;
             ActiveWindowChanged?.Invoke(current, NativeMethods.GetWindowTitle(current));
         }
+    }
+
+    public void Stop()
+    {
+        if (_foregroundHook != IntPtr.Zero)
+        {
+            _ = NativeMethods.UnhookWinEvent(_foregroundHook);
+            _foregroundHook = IntPtr.Zero;
+        }
+        if (_nameChangeHook != IntPtr.Zero)
+        {
+            _ = NativeMethods.UnhookWinEvent(_nameChangeHook);
+            _nameChangeHook = IntPtr.Zero;
+        }
+        _currentExternalHwnd = IntPtr.Zero;
     }
 
     private void OnWinEvent(
@@ -113,15 +131,6 @@ public sealed class WindowTracker : IDisposable
             return;
 
         _disposed = true;
-        if (_foregroundHook != IntPtr.Zero)
-        {
-            _ = NativeMethods.UnhookWinEvent(_foregroundHook);
-            _foregroundHook = IntPtr.Zero;
-        }
-        if (_nameChangeHook != IntPtr.Zero)
-        {
-            _ = NativeMethods.UnhookWinEvent(_nameChangeHook);
-            _nameChangeHook = IntPtr.Zero;
-        }
+        Stop();
     }
 }

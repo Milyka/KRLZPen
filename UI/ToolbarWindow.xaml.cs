@@ -26,6 +26,8 @@ public partial class ToolbarWindow : Window
     private readonly double? _initialLeft;
     private readonly double? _initialTop;
     private readonly Action? _onSaveSettings;
+    private readonly Action<SettingsHubWindow.HubTab>? _onOpenSettingsHub;
+    private readonly Action? _onGuestLobbyJoined;
 
     private IntPtr _hwnd;
     private HwndSource? _hwndSource;
@@ -33,6 +35,7 @@ public partial class ToolbarWindow : Window
     private NativeMethods.POINT _dragStartCursorPhys;
     private int _windowStartLeftPhys;
     private int _windowStartTopPhys;
+    private uint? _lastAffinity;
 
     public IntPtr Handle => _hwnd;
     public PopoverWindow Popover => _popover;
@@ -47,7 +50,9 @@ public partial class ToolbarWindow : Window
         double? initialTop = null,
         Action? onSaveSettings = null,
         OnlineAuthService? onlineAuth = null,
-        LobbySyncService? lobbySync = null)
+        LobbySyncService? lobbySync = null,
+        Action<SettingsHubWindow.HubTab>? onOpenSettingsHub = null,
+        Action? onGuestLobbyJoined = null)
     {
         _state = state;
         _layerManager = layerManager;
@@ -59,6 +64,8 @@ public partial class ToolbarWindow : Window
         _initialLeft = initialLeft;
         _initialTop = initialTop;
         _onSaveSettings = onSaveSettings;
+        _onOpenSettingsHub = onOpenSettingsHub;
+        _onGuestLobbyJoined = onGuestLobbyJoined;
         InitializeComponent();
 
         if (_onlineAuth is not null)
@@ -70,6 +77,7 @@ public partial class ToolbarWindow : Window
         Loaded += OnLoaded;
         Closed += OnWindowClosed;
         _state.PropertyChanged += OnStatePropertyChanged;
+        _state.KeyBindings.BindingsChanged += OnOnlineStateChanged;
         L.LanguageChanged += OnLanguageChanged;
 
         ApplyOrientation(_state.IsToolbarVertical);
@@ -78,6 +86,7 @@ public partial class ToolbarWindow : Window
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
+        ApplyCompactDockSizing();
         var workArea = NativeMethods.GetMonitorWorkAreaDip(this);
         if (_initialLeft.HasValue && _initialTop.HasValue &&
             double.IsFinite(_initialLeft.Value) && double.IsFinite(_initialTop.Value))
@@ -150,7 +159,12 @@ public partial class ToolbarWindow : Window
     {
         _hwndSource?.RemoveHook(WndProc);
         _hwndSource = null;
+        if (_onlineAuth is not null)
+            _onlineAuth.SessionChanged -= OnOnlineStateChanged;
+        if (_lobbySync is not null)
+            _lobbySync.LobbyStateChanged -= OnOnlineStateChanged;
         _state.PropertyChanged -= OnStatePropertyChanged;
+        _state.KeyBindings.BindingsChanged -= OnOnlineStateChanged;
         L.LanguageChanged -= OnLanguageChanged;
         _popover.HidePopover(immediate: true);
     }
@@ -253,6 +267,9 @@ public partial class ToolbarWindow : Window
         nameof(AppState.BackdropMode) or
         nameof(AppState.IsObsStealthEnabled) or
         nameof(AppState.IsWindowPinEnabled) or
+        nameof(AppState.IsGamingSafeModeEnabled) or
+        nameof(AppState.IsCompactDockEnabled) or
+        nameof(AppState.IsDrawingsHidden) or
         nameof(AppState.IsToolbarVertical) or
         nameof(AppState.IsLightTheme) or
         nameof(AppState.UseSystemAccentColor) or
@@ -260,6 +277,9 @@ public partial class ToolbarWindow : Window
 
     private void HandleStateChanged(string? propName)
     {
+        if (propName == nameof(AppState.IsCompactDockEnabled))
+            ApplyCompactDockSizing();
+
         if (AffectsDockVisuals(propName))
             RefreshVisualStates();
 
@@ -302,9 +322,10 @@ public partial class ToolbarWindow : Window
             ModeHalo.Visibility = Visibility.Collapsed;
         }
 
+        var kb = _state.KeyBindings;
         DragGrip.ToolTip = L.T("dock.drag_tip");
-        BtnMode.ToolTip = capturing ? L.T("dock.mode.draw_tip") : L.T("dock.mode.pass_tip");
-        BtnSelect.ToolTip = L.T("dock.select_tip");
+        BtnMode.ToolTip = $"{(capturing ? L.T("dock.mode.draw_tip") : L.T("dock.mode.pass_tip"))} [{kb.GetDisplay(HotkeyAction.ToggleDrawMode)}]";
+        BtnSelect.ToolTip = $"{(L.IsRussian ? "Выбор / перемещение" : "Select / Move")} [{kb.GetDisplay(HotkeyAction.ToolSelect)}]";
 
         bool selectActive = capturing && _state.ActiveTool == ToolType.Select;
         bool pencilActive = capturing && _state.ActiveTool == ToolType.Brush && _state.ActiveBrush.IsPencil();
@@ -342,19 +363,19 @@ public partial class ToolbarWindow : Window
                 ? $"{L.T("dock.online_tip")} · {_onlineAuth.CurrentSession.Handle}"
                 : L.T("dock.online_tip");
 
-        BtnPencil.ToolTip = L.F("dock.pencil_tip", L.BrushName(_state.LastPencilKind));
-        BtnPaintBrush.ToolTip = L.F("dock.paintbrush_tip", L.BrushName(_state.LastPaintBrushKind));
+        BtnPencil.ToolTip = $"{L.BrushName(_state.LastPencilKind)} [{kb.GetDisplay(HotkeyAction.ToolPencil)}]";
+        BtnPaintBrush.ToolTip = $"{L.BrushName(_state.LastPaintBrushKind)} [{kb.GetDisplay(HotkeyAction.ToolPaintBrush)}]";
         string eraserName = _state.LastEraserTool == ToolType.AreaEraser ? L.T("eraser.area_short") : L.T("eraser.object_short");
-        BtnEraser.ToolTip = L.F("dock.eraser_tip", eraserName);
-        BtnForms.ToolTip = L.T("dock.forms_tip");
-        BtnMarks.ToolTip = L.T("dock.marks_tip");
-        BtnText.ToolTip = L.T("dock.text_tip");
-        BtnPresentation.ToolTip = L.T("dock.pres_tip");
-        BtnColor.ToolTip = L.T("dock.color_tip");
+        BtnEraser.ToolTip = $"{eraserName} [{kb.GetDisplay(HotkeyAction.ToolEraser)}]";
+        BtnForms.ToolTip = $"{(L.IsRussian ? "Фигуры и свои штампы" : "Shapes & Custom Stamps")} [{kb.GetDisplay(HotkeyAction.ToolShape)}]";
+        BtnMarks.ToolTip = $"{(L.IsRussian ? "Штампы, номера и размытие" : "Stamps, Counters & Blur")} [{kb.GetDisplay(HotkeyAction.ToolMarks)}]";
+        BtnText.ToolTip = $"{(L.IsRussian ? "Текст" : "Text")} [{kb.GetDisplay(HotkeyAction.ToolText)}]";
+        BtnPresentation.ToolTip = $"{(L.IsRussian ? "Лазер / Прожектор / Лупа / Скриншот" : "Laser / Spotlight / Zoom / Screenshot")} [{kb.GetDisplay(HotkeyAction.ToolLaser)}]";
+        BtnColor.ToolTip = L.IsRussian ? "Палитра цветов (ЛКМ — открыть, X — поменять местами)" : "Color Palette (Click to open, X to swap)";
         BtnUndo.ToolTip = L.T("dock.undo_tip");
         BtnRedo.ToolTip = L.T("dock.redo_tip");
-        BtnClear.ToolTip = L.T("dock.clear_tip");
-        BtnSettings.ToolTip = L.T("dock.settings_tip");
+        BtnClear.ToolTip = $"{(L.IsRussian ? "Очистить слой" : "Clear Layer")} [{kb.GetDisplay(HotkeyAction.ClearLayer)}]";
+        BtnSettings.ToolTip = L.IsRussian ? "Настройки, справочник клавиш и свои фигуры" : "Settings, Shortcuts Guide & Custom Shapes";
 
         BtnSelect.Content = IconFactory.CreateToolIcon(ToolType.Select, BtnSelect.Foreground, 15.5);
         BtnPencil.Content = IconFactory.CreatePencilIcon(BtnPencil.Foreground, 15.5);
@@ -404,9 +425,32 @@ public partial class ToolbarWindow : Window
         BtnUndo.IsEnabled = _state.CanUndo;
         BtnRedo.IsEnabled = _state.CanRedo;
 
-        StealthIndicatorDot.Visibility = (_state.IsObsStealthEnabled || _state.IsWindowPinEnabled)
+        StealthIndicatorDot.Visibility = (_state.IsObsStealthEnabled || _state.IsWindowPinEnabled || _state.IsGamingSafeModeEnabled)
             ? Visibility.Visible
             : Visibility.Collapsed;
+    }
+
+    private void ApplyCompactDockSizing()
+    {
+        var workArea = NativeMethods.GetMonitorWorkAreaDip(this);
+        bool compact = _state.IsCompactDockEnabled || workArea.Height < 740.0;
+        double btnH = compact ? 28.0 : 34.0;
+        double btnW = compact ? 32.0 : 36.0;
+        var margin = compact ? new Thickness(0, 0.5, 0, 0.5) : new Thickness(0, 1.5, 0, 1.5);
+
+        Button[] buttons =
+        [
+            BtnMode, BtnSelect, BtnPencil, BtnPaintBrush, BtnEraser,
+            BtnForms, BtnMarks, BtnText, BtnPresentation, BtnColor,
+            BtnUndo, BtnRedo, BtnClear, BtnOnline, BtnSettings
+        ];
+        foreach (var b in buttons)
+        {
+            b.Width = btnW;
+            b.Height = btnH;
+            b.Margin = margin;
+        }
+        ClampToMonitorWorkArea();
     }
 
     private void SetDockButtonState(Button btn, bool active, bool isDanger = false)
@@ -438,7 +482,11 @@ public partial class ToolbarWindow : Window
             uint affinity = _state.IsObsStealthEnabled
                 ? NativeMethods.WDA_EXCLUDEFROMCAPTURE
                 : NativeMethods.WDA_NONE;
-            NativeMethods.SetWindowDisplayAffinity(_hwnd, affinity);
+            if (_lastAffinity != affinity)
+            {
+                _lastAffinity = affinity;
+                NativeMethods.SetWindowDisplayAffinity(_hwnd, affinity);
+            }
         }
         _popover.ApplyObsStealth();
         _sideSliders.ApplyObsStealth();
@@ -471,6 +519,12 @@ public partial class ToolbarWindow : Window
 
     private void OnPencilButtonClick(object sender, RoutedEventArgs e)
     {
+        bool alreadyActive = _state.IsDrawMode && _state.ActiveTool == ToolType.Brush && _state.ActiveBrush.IsPencil();
+        if (alreadyActive)
+        {
+            TogglePopover("pencil", BtnPencil);
+            return;
+        }
         _popover.HidePopover();
         _state.ActiveBrush = _state.LastPencilKind;
         _state.ActiveTool = ToolType.Brush;
@@ -480,6 +534,12 @@ public partial class ToolbarWindow : Window
 
     private void OnPaintBrushButtonClick(object sender, RoutedEventArgs e)
     {
+        bool alreadyActive = _state.IsDrawMode && _state.ActiveTool == ToolType.Brush && !_state.ActiveBrush.IsPencil();
+        if (alreadyActive)
+        {
+            TogglePopover("paintbrush", BtnPaintBrush);
+            return;
+        }
         _popover.HidePopover();
         _state.ActiveBrush = _state.LastPaintBrushKind;
         _state.ActiveTool = ToolType.Brush;
@@ -489,6 +549,12 @@ public partial class ToolbarWindow : Window
 
     private void OnEraserButtonClick(object sender, RoutedEventArgs e)
     {
+        bool alreadyActive = _state.IsDrawMode && _state.ActiveTool.IsEraserTool();
+        if (alreadyActive)
+        {
+            TogglePopover("eraser", BtnEraser);
+            return;
+        }
         _popover.HidePopover();
         _state.ActiveTool = _state.LastEraserTool;
         if (!_state.IsDrawMode) _state.IsDrawMode = true;
@@ -497,6 +563,12 @@ public partial class ToolbarWindow : Window
 
     private void OnFormsButtonClick(object sender, RoutedEventArgs e)
     {
+        bool alreadyActive = _state.IsDrawMode && (_state.ActiveTool.IsShapeTool() || _state.ActiveTool == ToolType.CustomStamp);
+        if (alreadyActive)
+        {
+            TogglePopover("forms", BtnForms);
+            return;
+        }
         _popover.HidePopover();
         _state.ActiveTool = _state.LastShapeTool;
         if (!_state.IsDrawMode) _state.IsDrawMode = true;
@@ -505,6 +577,12 @@ public partial class ToolbarWindow : Window
 
     private void OnMarksButtonClick(object sender, RoutedEventArgs e)
     {
+        bool alreadyActive = _state.IsDrawMode && _state.ActiveTool.IsMarkTool();
+        if (alreadyActive)
+        {
+            TogglePopover("marks", BtnMarks);
+            return;
+        }
         _popover.HidePopover();
         _state.ActiveTool = _state.LastMarkTool;
         if (!_state.IsDrawMode) _state.IsDrawMode = true;
@@ -513,6 +591,12 @@ public partial class ToolbarWindow : Window
 
     private void OnTextButtonClick(object sender, RoutedEventArgs e)
     {
+        bool alreadyActive = _state.IsDrawMode && _state.ActiveTool == ToolType.Text;
+        if (alreadyActive)
+        {
+            TogglePopover("text", BtnText);
+            return;
+        }
         _popover.HidePopover();
         _state.ActiveTool = ToolType.Text;
         if (!_state.IsDrawMode) _state.IsDrawMode = true;
@@ -521,6 +605,12 @@ public partial class ToolbarWindow : Window
 
     private void OnPresentationButtonClick(object sender, RoutedEventArgs e)
     {
+        bool alreadyActive = _state.IsDrawMode && _state.ActiveTool.IsPresentationTool();
+        if (alreadyActive)
+        {
+            TogglePopover("pres", BtnPresentation);
+            return;
+        }
         _popover.HidePopover();
         _state.ActiveTool = _state.LastPresentationTool;
         if (!_state.IsDrawMode) _state.IsDrawMode = true;
@@ -529,10 +619,8 @@ public partial class ToolbarWindow : Window
 
     private void OnColorButtonClick(object sender, RoutedEventArgs e)
     {
-        _popover.HidePopover();
-        _state.SwapColors();
-        _overlayWindow.ApplyStyleChangesToSelection();
-        RefreshVisualStates();
+        // Left-click directly opens Color Palette for intuitive discovery (X or swap button flips Color 1 <-> Color 2)
+        TogglePopover("color", BtnColor);
     }
 
     private void OnSettingsButtonClick(object sender, RoutedEventArgs e)
@@ -626,6 +714,10 @@ public partial class ToolbarWindow : Window
 
     private void OpenPopover(string key, FrameworkElement anchor, bool isInPlaceRefresh = false)
     {
+        // Critical gaming safety: an in-place refresh MUST NEVER pop open a closed popover!
+        if (isInPlaceRefresh && (!_popover.IsEffectivelyOpen || !string.Equals(_popover.ActivePopoverKey, key, StringComparison.Ordinal)))
+            return;
+
         UIElement content = BuildPopoverContent(key, anchor);
         _popover.ShowPopover(key, content, anchor, _state.IsToolbarVertical, isInPlaceRefresh);
         RefreshVisualStates();
@@ -710,7 +802,10 @@ public partial class ToolbarWindow : Window
                 _overlayWindow.ApplyStyleChangesToSelection();
                 _onSaveSettings?.Invoke();
             },
-            () => OpenPopover("forms", anchor, isInPlaceRefresh: true)),
+            () => OpenPopover("forms", anchor, isInPlaceRefresh: true),
+            onOpenCustomShapesStudio: _onOpenSettingsHub is not null
+                ? () => _onOpenSettingsHub(SettingsHubWindow.HubTab.CustomShapes)
+                : null),
 
         "marks" => new MarksPopoverView(
             _state,
@@ -819,7 +914,8 @@ public partial class ToolbarWindow : Window
                 _onSaveSettings?.Invoke();
                 OpenPopover("settings", anchor, isInPlaceRefresh: true);
             },
-            onSaveSettings: () => _onSaveSettings?.Invoke()),
+            onSaveSettings: () => _onSaveSettings?.Invoke(),
+            onOpenSettingsHub: _onOpenSettingsHub),
 
         "online" => (_onlineAuth is not null && _lobbySync is not null)
             ? new OnlinePopoverView(
@@ -827,7 +923,8 @@ public partial class ToolbarWindow : Window
                 _lobbySync,
                 _overlayWindow,
                 () => OpenPopover("online", anchor, isInPlaceRefresh: true),
-                RefreshVisualStates)
+                RefreshVisualStates,
+                _onGuestLobbyJoined)
             : new Border(),
 
         _ => new Border()

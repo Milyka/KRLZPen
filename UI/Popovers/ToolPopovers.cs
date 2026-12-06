@@ -6,6 +6,7 @@ using KRLZPen.Core.Interop;
 using KRLZPen.Core.Layers;
 using KRLZPen.Core.Localization;
 using KRLZPen.Core.Models;
+using KRLZPen.Core.Persistence;
 using KRLZPen.Core.Security;
 using KRLZPen.Rendering;
 
@@ -180,9 +181,75 @@ public static class ToolPopovers
         AppState state,
         Action<ToolType> onSelectTool,
         Action onShapeSettingsChanged,
-        Action onRefreshSelf)
+        Action onRefreshSelf,
+        Action? onOpenCustomShapesStudio = null)
     {
         var root = new StackPanel { Width = 324 };
+
+        // User's Custom Pixel-Art & Image Shapes strip
+        var customStamps = CustomStampStore.GetAll();
+        var customHeader = new DockPanel { Margin = new Thickness(2, 0, 2, 4) };
+        if (onOpenCustomShapesStudio is not null)
+        {
+            var addCustomBtn = PopoverUi.CreatePillToggle(
+                L.IsRussian ? "+ Создать свою" : "+ Create New",
+                isActive: false,
+                onClick: onOpenCustomShapesStudio);
+            addCustomBtn.Height = 22;
+            addCustomBtn.FontSize = 10.5;
+            DockPanel.SetDock(addCustomBtn, Dock.Right);
+            customHeader.Children.Add(addCustomBtn);
+        }
+        customHeader.Children.Add(new TextBlock
+        {
+            Text = L.IsRussian ? $"Мои фигуры ({customStamps.Count})" : $"My Custom Shapes ({customStamps.Count})",
+            FontFamily = PopoverUi.FluentFont,
+            FontSize = 11,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = PopoverUi.Accent,
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        root.Children.Add(customHeader);
+
+        if (customStamps.Count > 0)
+        {
+            var customWrap = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
+            foreach (var cs in customStamps)
+            {
+                bool active = state.ActiveTool == ToolType.CustomStamp &&
+                              string.Equals(state.SelectedCustomStampId, cs.Id, StringComparison.OrdinalIgnoreCase);
+                var thumb = CustomStampStore.LoadThumbnailWpf(cs.Id);
+                UIElement content = thumb is not null
+                    ? new Image { Source = thumb, Width = 22, Height = 22, Stretch = Stretch.Uniform }
+                    : new TextBlock { Text = "★", Foreground = PopoverUi.TextPrimary };
+                if (content is Image img)
+                    RenderOptions.SetBitmapScalingMode(img, cs.IsPixelArt ? BitmapScalingMode.NearestNeighbor : BitmapScalingMode.HighQuality);
+
+                var capturedId = cs.Id;
+                var cellBtn = new Button
+                {
+                    Width = 34,
+                    Height = 34,
+                    Margin = new Thickness(2),
+                    Cursor = Cursors.Hand,
+                    Focusable = false,
+                    ToolTip = cs.Name,
+                    Background = active ? PopoverUi.AccentSoft : PopoverUi.CardFill,
+                    BorderBrush = active ? PopoverUi.Accent : PopoverUi.BorderSubtle,
+                    BorderThickness = new Thickness(1),
+                    Content = content,
+                    Template = PopoverUi.BuildRoundedButtonTemplate(8)
+                };
+                cellBtn.Click += (_, _) =>
+                {
+                    state.SelectedCustomStampId = capturedId;
+                    onSelectTool(ToolType.CustomStamp);
+                    onRefreshSelf();
+                };
+                customWrap.Children.Add(cellBtn);
+            }
+            root.Children.Add(customWrap);
+        }
 
         // Compact category filter tabs
         var tabRow = new WrapPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 6) };
@@ -438,6 +505,19 @@ public static class ToolPopovers
             },
             diameter: 38));
 
+        grid.Children.Add(PopoverUi.CreateCircularToolButton(
+            IconFactory.CreateEyeIcon(state.IsDrawingsHidden ? PopoverUi.Accent : ShapeIconMono, !state.IsDrawingsHidden, 16),
+            L.IsRussian
+                ? $"Скрыть / показать рисунки ({state.KeyBindings.GetDisplay(HotkeyAction.ToggleHideDrawings)})"
+                : $"Hide / show drawings ({state.KeyBindings.GetDisplay(HotkeyAction.ToggleHideDrawings)})",
+            state.IsDrawingsHidden,
+            () =>
+            {
+                state.IsDrawingsHidden = !state.IsDrawingsHidden;
+                onRefreshSelf();
+            },
+            diameter: 38));
+
         root.Children.Add(grid);
 
         root.Children.Add(PopoverUi.MakeDivider(new Thickness(0, 8, 0, 6)));
@@ -589,17 +669,61 @@ public static class ToolPopovers
         Action onCollapseToTray,
         Action onExit,
         Action onRefreshSelf,
-        Action? onSaveSettings = null)
+        Action? onSaveSettings = null,
+        Action<SettingsHubWindow.HubTab>? onOpenSettingsHub = null)
     {
-        var root = new StackPanel { Width = 266 };
+        var root = new StackPanel { Width = 276 };
         root.Children.Add(PopoverUi.MakeSectionLabel(L.T("settings.title")));
+
+        // Gaming Safe Mode toggle (Focus & Mouse Protection)
+        var gameIcon = IconFactory.MakeStrokePath(
+            "M4,6.5 L14,6.5 L15,12.5 C15,14 13.5,14.5 12.2,13.4 L10.6,11.5 L7.4,11.5 L5.8,13.4 C4.5,14.5 3,14 3,12.5 Z M6.5,8.2 L6.5,10.2 M5.5,9.2 L7.5,9.2 M12.2,8.5 A0.6,0.6 0 1 1 12.19,8.5 Z",
+            state.IsGamingSafeModeEnabled ? PopoverUi.GreenAccent : ShapeIconMono, 15, 1.35);
+        root.Children.Add(PopoverUi.CreateActionRowButton(
+            L.IsRussian ? "Игровой режим (Защита мыши)" : "Gaming Safe Mode (Focus Lock)",
+            gameIcon,
+            () =>
+            {
+                state.IsGamingSafeModeEnabled = !state.IsGamingSafeModeEnabled;
+                onSaveSettings?.Invoke();
+                onRefreshSelf();
+            },
+            isActive: state.IsGamingSafeModeEnabled,
+            trailingText: state.IsGamingSafeModeEnabled ? L.T("common.on") : L.T("common.off")));
+
+        // Studio shortcuts: Human Guide, Key Remapper, Custom Pixel/Image Shapes
+        if (onOpenSettingsHub is not null)
+        {
+            var guideIcon = IconFactory.MakeStrokePath("M3.5,3.5 L8.5,4.2 L8.5,14.5 L3.5,13.8 Z M14.5,3.5 L9.5,4.2 L9.5,14.5 L14.5,13.8 Z", PopoverUi.Accent, 14, 1.35);
+            root.Children.Add(PopoverUi.CreateActionRowButton(
+                L.IsRussian ? "Справочник клавиш" : "Shortcuts Guide",
+                guideIcon,
+                () => onOpenSettingsHub(SettingsHubWindow.HubTab.Guide),
+                trailingText: "→"));
+
+            var keysIcon = IconFactory.MakeStrokePath("M2.5,5 L15.5,5 L15.5,13 L2.5,13 Z M5,8 L6,8 M8,8 L10,8 M12,8 L13,8 M6,10.5 L12,10.5", PopoverUi.Accent, 14, 1.35);
+            root.Children.Add(PopoverUi.CreateActionRowButton(
+                L.IsRussian ? "Переназначение клавиш" : "Remap Hotkeys",
+                keysIcon,
+                () => onOpenSettingsHub(SettingsHubWindow.HubTab.Hotkeys),
+                trailingText: "→"));
+
+            var customIcon = IconFactory.MakeStrokePath("M9,2.5 L10.9,6.7 L15.5,7.2 L12,10.3 L13,14.8 L9,12.4 L5,14.8 L6,10.3 L2.5,7.2 L7.1,6.7 Z", PopoverUi.Accent, 14, 1.35);
+            root.Children.Add(PopoverUi.CreateActionRowButton(
+                L.IsRussian ? "Доп. настройки: Свои фигуры" : "Extra: Custom Pixel & Image Shapes",
+                customIcon,
+                () => onOpenSettingsHub(SettingsHubWindow.HubTab.CustomShapes),
+                trailingText: $"{CustomStampStore.GetAll().Count}"));
+
+            root.Children.Add(PopoverUi.MakeDivider(new Thickness(0, 5, 0, 5)));
+        }
 
         var pinIcon = IconFactory.MakeStrokePath("M6,2.5 L12,2.5 L11,7 L13.5,9.5 L13.5,11 L9.5,11 L9.5,15.5 L8.5,15.5 L8.5,11 L4.5,11 L4.5,9.5 L7,7 Z",
             state.IsWindowPinEnabled ? PopoverUi.Accent : ShapeIconMono, 14, 1.35);
         root.Children.Add(PopoverUi.CreateActionRowButton(
             L.T("settings.window_pin"),
             pinIcon,
-            () => { layerManager.SetWindowPinMode(!state.IsWindowPinEnabled); onRefreshSelf(); },
+            () => { layerManager.SetWindowPinMode(!state.IsWindowPinEnabled); onSaveSettings?.Invoke(); onRefreshSelf(); },
             isActive: state.IsWindowPinEnabled,
             trailingText: state.IsWindowPinEnabled ? state.PinnedWindowLabel : L.T("common.global")));
 
@@ -612,6 +736,15 @@ public static class ToolPopovers
             () => { onToggleObsStealth(); onRefreshSelf(); },
             isActive: state.IsObsStealthEnabled,
             trailingText: state.IsObsStealthEnabled ? L.T("common.hidden") : L.T("common.off")));
+
+        var compactIcon = IconFactory.MakeStrokePath("M4,4 L14,4 M4,9 L14,9 M4,14 L14,14",
+            state.IsCompactDockEnabled ? PopoverUi.Accent : ShapeIconMono, 14, 1.45);
+        root.Children.Add(PopoverUi.CreateActionRowButton(
+            L.IsRussian ? "Компактная панель (ноутбуки)" : "Compact Dock (laptops)",
+            compactIcon,
+            () => { state.IsCompactDockEnabled = !state.IsCompactDockEnabled; onSaveSettings?.Invoke(); onRefreshSelf(); },
+            isActive: state.IsCompactDockEnabled,
+            trailingText: state.IsCompactDockEnabled ? L.T("common.on") : L.T("common.off")));
 
         var orientIcon = IconFactory.MakeStrokePath("M3,5 L15,5 M3,9 L15,9 M3,13 L10,13 M13,11 L15,13 L13,15", ShapeIconMono, 14, 1.45);
         root.Children.Add(PopoverUi.CreateActionRowButton(

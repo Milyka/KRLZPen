@@ -1,4 +1,5 @@
 using System.Windows.Interop;
+using KRLZPen.Core.Models;
 
 namespace KRLZPen.Core.Interop;
 
@@ -17,25 +18,31 @@ public enum HotkeyAction
     ToggleZoom = 110,
     ClearLayer = 111,
     Escape = 112,
-    ShowAuthorSignature = 113
+    ShowAuthorSignature = 113,
+    ToggleHideDrawings = 114,
+    ToggleGamingSafeMode = 115
 }
 
 /// <summary>
-/// Manages global Win32 RegisterHotKey bindings with safe cleanup on exit.
+/// Manages global Win32 RegisterHotKey bindings with live re-registration on remap,
+/// Gaming Safe Mode filtering (prevents accidental focus-hijacking during games),
+/// and safe cleanup on exit.
 /// Escape is registered dynamically ONLY while the overlay is interactive so it never steals
 /// Escape from games or other applications during Click-Through Mode.
 /// </summary>
 public sealed class HotkeyManager : IDisposable
 {
     private readonly List<int> _registeredIds = [];
+    private readonly HashSet<HotkeyAction> _failedActions = [];
     private IntPtr _hwnd;
     private HwndSource? _hwndSource;
     private bool _escapeRegistered;
     private bool _disposed;
 
+    public IReadOnlyCollection<HotkeyAction> FailedActions => _failedActions;
     public event Action<HotkeyAction>? HotkeyPressed;
 
-    public void Attach(IntPtr hwnd)
+    public void Attach(IntPtr hwnd, KeyBindingConfig? config = null, bool gamingSafeMode = false)
     {
         if (_hwnd != IntPtr.Zero || hwnd == IntPtr.Zero)
             return;
@@ -44,23 +51,50 @@ public sealed class HotkeyManager : IDisposable
         _hwndSource = HwndSource.FromHwnd(hwnd);
         _hwndSource?.AddHook(WndProc);
 
-        const uint ctrlShift = NativeMethods.MOD_CONTROL | NativeMethods.MOD_SHIFT | NativeMethods.MOD_NOREPEAT;
+        ApplyBindings(config ?? KeyBindingConfig.CreateDefault(), gamingSafeMode);
+    }
 
-        Register(HotkeyAction.ToggleDrawMode, ctrlShift, NativeMethods.VK_D);
-        Register(HotkeyAction.ToolSelect, ctrlShift, NativeMethods.VK_1);
-        Register(HotkeyAction.ToolPencil, ctrlShift, NativeMethods.VK_2);
-        Register(HotkeyAction.ToolPaintBrush, ctrlShift, NativeMethods.VK_3);
-        Register(HotkeyAction.ToolEraser, ctrlShift, NativeMethods.VK_4);
-        Register(HotkeyAction.ToolShape, ctrlShift, NativeMethods.VK_5);
-        Register(HotkeyAction.ToolMarks, ctrlShift, NativeMethods.VK_6);
-        Register(HotkeyAction.ToolText, ctrlShift, NativeMethods.VK_7);
-        Register(HotkeyAction.ToolLaser, ctrlShift, NativeMethods.VK_8);
-        Register(HotkeyAction.ToggleSpotlight, ctrlShift, NativeMethods.VK_S);
-        Register(HotkeyAction.ToggleZoom, ctrlShift, NativeMethods.VK_Z);
-        Register(HotkeyAction.ClearLayer, ctrlShift, NativeMethods.VK_C);
+    /// <summary>
+    /// Dynamically unregisters old bindings and registers the active KeyBindingConfig.
+    /// When <paramref name="gamingSafeMode"/> is true, any binding flagged as a WASD/FPS hazard
+    /// (such as Ctrl+Shift+D/S/1..8) is skipped while in Gaming Safe Mode so it can never hijack a match!
+    /// </summary>
+    public void ApplyBindings(KeyBindingConfig config, bool gamingSafeMode)
+    {
+        if (_disposed || _hwnd == IntPtr.Zero)
+            return;
 
-        const uint ctrlShiftAlt = NativeMethods.MOD_CONTROL | NativeMethods.MOD_SHIFT | NativeMethods.MOD_ALT | NativeMethods.MOD_NOREPEAT;
-        Register(HotkeyAction.ShowAuthorSignature, ctrlShiftAlt, NativeMethods.VK_K);
+        foreach (int id in _registeredIds)
+            _ = NativeMethods.UnregisterHotKey(_hwnd, id);
+        _registeredIds.Clear();
+        _failedActions.Clear();
+
+        foreach (var action in KeyBindingConfig.RemappableActions)
+        {
+            var spec = config.GetBinding(action);
+            if (spec.IsEmpty)
+                continue;
+
+            // In Gaming Safe Mode, never register WASD/FPS-colliding shortcuts (keep safe toggles active)
+            if (gamingSafeMode && action != HotkeyAction.ToggleGamingSafeMode && KeyBindingConfig.IsGamingHazard(spec))
+                continue;
+
+            int id = (int)action;
+            uint mods = spec.Modifiers | NativeMethods.MOD_NOREPEAT;
+            if (NativeMethods.RegisterHotKey(_hwnd, id, mods, spec.VirtualKey))
+                _registeredIds.Add(id);
+            else
+                _failedActions.Add(action);
+        }
+
+        // Hidden author signature shortcut (non-WASD)
+        var sigSpec = config.GetBinding(HotkeyAction.ShowAuthorSignature);
+        if (!sigSpec.IsEmpty)
+        {
+            int sigId = (int)HotkeyAction.ShowAuthorSignature;
+            if (NativeMethods.RegisterHotKey(_hwnd, sigId, sigSpec.Modifiers | NativeMethods.MOD_NOREPEAT, sigSpec.VirtualKey))
+                _registeredIds.Add(sigId);
+        }
     }
 
     public void SetEscapeCaptureEnabled(bool enabled)
@@ -81,18 +115,11 @@ public sealed class HotkeyManager : IDisposable
         }
     }
 
-    private void Register(HotkeyAction action, uint modifiers, uint vk)
-    {
-        int id = (int)action;
-        if (NativeMethods.RegisterHotKey(_hwnd, id, modifiers, vk))
-            _registeredIds.Add(id);
-    }
-
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
         if (msg == NativeMethods.WM_HOTKEY)
         {
-            int id = wParam.ToInt32();
+            int id = unchecked((int)(long)wParam);
             if (Enum.IsDefined(typeof(HotkeyAction), id))
             {
                 HotkeyPressed?.Invoke((HotkeyAction)id);

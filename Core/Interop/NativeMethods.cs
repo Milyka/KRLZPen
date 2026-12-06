@@ -175,6 +175,16 @@ internal static class NativeMethods
         public IntPtr hIcon;
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
         public string szTip;
+        public uint dwState;
+        public uint dwStateMask;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)]
+        public string szInfo;
+        public uint uTimeoutOrVersion;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)]
+        public string szInfoTitle;
+        public uint dwInfoFlags;
+        public Guid guidItem;
+        public IntPtr hBalloonIcon;
     }
 
     [DllImport("user32.dll", EntryPoint = "GetWindowLongPtr", SetLastError = true)]
@@ -325,6 +335,9 @@ internal static class NativeMethods
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool DestroyIcon(IntPtr hIcon);
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern uint RegisterWindowMessage(string lpString);
+
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool Shell_NotifyIcon(uint dwMessage, ref NOTIFYICONDATA lpData);
@@ -334,8 +347,8 @@ internal static class NativeMethods
         if (hwnd == IntPtr.Zero || !IsWindow(hwnd))
             return;
 
-        long exStyle = GetWindowLongPtr(hwnd, GWL_EXSTYLE).ToInt64();
-        exStyle |= WS_EX_TOOLWINDOW;
+        long curStyle = GetWindowLongPtr(hwnd, GWL_EXSTYLE).ToInt64();
+        long exStyle = curStyle | WS_EX_TOOLWINDOW;
 
         if (noActivate)
             exStyle |= WS_EX_NOACTIVATE;
@@ -346,6 +359,10 @@ internal static class NativeMethods
             exStyle |= WS_EX_TRANSPARENT;
         else
             exStyle &= ~WS_EX_TRANSPARENT;
+
+        // Avoid redundant SetWindowLongPtr / SWP_FRAMECHANGED calls that disturb DWM/fullscreen games
+        if (exStyle == curStyle)
+            return;
 
         SetWindowLongPtr(hwnd, GWL_EXSTYLE, new IntPtr(exStyle));
         SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);

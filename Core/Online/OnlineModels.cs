@@ -75,6 +75,7 @@ public sealed class OnlineStroke
     public SKColor Color { get; set; } = new(0x60, 0xCD, 0xFF);
     public string ColorHex { get; set; } = "#60CDFF";
     public float Width { get; set; } = 4f;
+    public float Opacity { get; set; } = 1f;
     public List<SKPoint> Points { get; set; } = []; // Normalized 0..1 coordinates
     public long CreatedAt { get; set; }
 }

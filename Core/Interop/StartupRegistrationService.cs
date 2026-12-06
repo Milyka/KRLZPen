@@ -40,7 +40,22 @@ public static class StartupRegistrationService
                 if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
                     return false;
 
-                key.SetValue(ValueName, $"\"{exePath}\"", RegistryValueKind.String);
+                // Never register bare dotnet.exe when launched via `dotnet KRLZPen.dll`
+                string fileName = Path.GetFileName(exePath);
+                string command;
+                if (string.Equals(fileName, "dotnet.exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    string dllPath = Path.Combine(AppContext.BaseDirectory, "KRLZPen.dll");
+                    if (!File.Exists(dllPath))
+                        return false;
+                    command = $"\"{exePath}\" \"{dllPath}\"";
+                }
+                else
+                {
+                    command = $"\"{exePath}\"";
+                }
+
+                key.SetValue(ValueName, command, RegistryValueKind.String);
                 return true;
             }
 

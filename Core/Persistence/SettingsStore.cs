@@ -14,11 +14,14 @@ public sealed class UserSettingsData
     public bool UseSystemAccentColor { get; set; }
     public bool IsObsStealthEnabled { get; set; }
     public bool IsWindowPinEnabled { get; set; }
+    public bool IsGamingSafeModeEnabled { get; set; }
+    public bool IsCompactDockEnabled { get; set; }
     public bool SmoothAnimationsEnabled { get; set; } = true;
     public ArrowheadStyle ArrowheadStyle { get; set; } = ArrowheadStyle.OpenChevron;
     public bool IsToolbarVertical { get; set; } = true;
     public double? ToolbarLeft { get; set; }
     public double? ToolbarTop { get; set; }
+    public Dictionary<string, string>? CustomKeyBindings { get; set; }
 
     // Independent Pencil & Paint Brush profiles
     public BrushKind LastPencilKind { get; set; } = BrushKind.StandardPencil;
@@ -67,20 +70,26 @@ public sealed class UserSettingsData
 }
 
 /// <summary>
-/// Persists user preferences as clean JSON at %LocalAppData%\KRLZPen\settings.json.
+/// Persists user preferences atomically as clean JSON at %LocalAppData%\KRLZPen\settings.json
+/// with finite-value guards and forward-compatible enum deserialization.
 /// </summary>
 public static class SettingsStore
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
-        Converters = { new JsonStringEnumConverter() }
+        PropertyNameCaseInsensitive = true,
+        NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals,
+        Converters = { new JsonStringEnumConverter(allowIntegerValues: true) }
     };
 
     public static string SettingsFilePath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "KRLZPen",
         "settings.json");
+
+    private static float SafeClamp(float val, float min, float max, float fallback) =>
+        float.IsFinite(val) ? Math.Clamp(val, min, max) : fallback;
 
     public static UserSettingsData Load(string? customPath = null)
     {
@@ -94,7 +103,7 @@ public static class SettingsStore
                 if (loaded is not null)
                 {
                     loaded.Language = string.Equals(loaded.Language, "ru", StringComparison.OrdinalIgnoreCase) ? "ru" : "en";
-                    loaded.HoldToSnapSeconds = Math.Clamp(loaded.HoldToSnapSeconds, 0.5f, 4.0f);
+                    loaded.HoldToSnapSeconds = SafeClamp(loaded.HoldToSnapSeconds, 0.5f, 4.0f, 1.5f);
                     return loaded;
                 }
             }
@@ -117,7 +126,9 @@ public static class SettingsStore
                 Directory.CreateDirectory(dir);
 
             string json = JsonSerializer.Serialize(settings, JsonOptions);
-            File.WriteAllText(path, json);
+            string tmpPath = path + ".tmp";
+            File.WriteAllText(tmpPath, json);
+            File.Move(tmpPath, path, overwrite: true);
         }
         catch
         {
@@ -129,54 +140,57 @@ public static class SettingsStore
     {
         state.LanguageCode = s.Language;
         state.HoldToSnapEnabled = s.HoldToSnapEnabled;
-        state.HoldToSnapSeconds = s.HoldToSnapSeconds;
+        state.HoldToSnapSeconds = SafeClamp(s.HoldToSnapSeconds, 0.5f, 4.0f, 1.5f);
         state.IsLightTheme = s.IsLightTheme;
         state.UseSystemAccentColor = s.UseSystemAccentColor;
         state.IsObsStealthEnabled = s.IsObsStealthEnabled;
         state.IsWindowPinEnabled = s.IsWindowPinEnabled;
+        state.IsGamingSafeModeEnabled = s.IsGamingSafeModeEnabled;
+        state.IsCompactDockEnabled = s.IsCompactDockEnabled;
         state.SmoothAnimationsEnabled = s.SmoothAnimationsEnabled;
         state.ArrowheadStyle = s.ArrowheadStyle;
         state.IsToolbarVertical = s.IsToolbarVertical;
+        state.KeyBindings.ImportFromMap(s.CustomKeyBindings, notify: false);
 
-        state.StandardPencilProfile.Size = Math.Clamp(s.StandardPencilSize, 1f, 60f);
-        state.StandardPencilProfile.Opacity = Math.Clamp(s.StandardPencilOpacity, 0.1f, 1f);
-        state.StandardPencilProfile.Smoothing = Math.Clamp(s.StandardPencilSmoothing, 0f, 1f);
+        state.StandardPencilProfile.Size = SafeClamp(s.StandardPencilSize, 1f, 60f, 2.0f);
+        state.StandardPencilProfile.Opacity = SafeClamp(s.StandardPencilOpacity, 0.1f, 1f, 1.0f);
+        state.StandardPencilProfile.Smoothing = SafeClamp(s.StandardPencilSmoothing, 0f, 1f, 0.35f);
         state.StandardPencilPixelSnap = s.StandardPencilPixelSnap;
-        state.SketchPencilProfile.Size = Math.Clamp(s.SketchPencilSize, 1f, 60f);
-        state.SketchPencilProfile.Opacity = Math.Clamp(s.SketchPencilOpacity, 0.1f, 1f);
-        state.SketchPencilProfile.Smoothing = Math.Clamp(s.SketchPencilSmoothing, 0f, 1f);
+        state.SketchPencilProfile.Size = SafeClamp(s.SketchPencilSize, 1f, 60f, 2.5f);
+        state.SketchPencilProfile.Opacity = SafeClamp(s.SketchPencilOpacity, 0.1f, 1f, 0.92f);
+        state.SketchPencilProfile.Smoothing = SafeClamp(s.SketchPencilSmoothing, 0f, 1f, 0.30f);
         state.SketchLeadHardness = s.SketchLeadHardness;
-        state.SketchGrainIntensity = s.SketchGrainIntensity;
-        state.RibbonPencilProfile.Size = Math.Clamp(s.RibbonPencilSize, 1f, 60f);
-        state.RibbonPencilProfile.Opacity = Math.Clamp(s.RibbonPencilOpacity, 0.1f, 1f);
-        state.RibbonPencilProfile.Smoothing = Math.Clamp(s.RibbonPencilSmoothing, 0f, 1f);
-        state.RibbonTaperStrength = s.RibbonTaperStrength;
-        state.RibbonVelocitySensitivity = s.RibbonVelocitySensitivity;
-        state.PaintBrushProfile.Size = Math.Clamp(s.PaintBrushSize, 1f, 60f);
-        state.PaintBrushProfile.Opacity = Math.Clamp(s.PaintBrushOpacity, 0.1f, 1f);
-        state.PaintBrushProfile.Smoothing = Math.Clamp(s.PaintBrushSmoothing, 0f, 1f);
+        state.SketchGrainIntensity = SafeClamp(s.SketchGrainIntensity, 0.1f, 1f, 0.55f);
+        state.RibbonPencilProfile.Size = SafeClamp(s.RibbonPencilSize, 1f, 60f, 4.0f);
+        state.RibbonPencilProfile.Opacity = SafeClamp(s.RibbonPencilOpacity, 0.1f, 1f, 1.0f);
+        state.RibbonPencilProfile.Smoothing = SafeClamp(s.RibbonPencilSmoothing, 0f, 1f, 0.55f);
+        state.RibbonTaperStrength = SafeClamp(s.RibbonTaperStrength, 0f, 1f, 0.65f);
+        state.RibbonVelocitySensitivity = SafeClamp(s.RibbonVelocitySensitivity, 0.1f, 1f, 0.55f);
+        state.PaintBrushProfile.Size = SafeClamp(s.PaintBrushSize, 1f, 60f, 12.0f);
+        state.PaintBrushProfile.Opacity = SafeClamp(s.PaintBrushOpacity, 0.1f, 1f, 0.90f);
+        state.PaintBrushProfile.Smoothing = SafeClamp(s.PaintBrushSmoothing, 0f, 1f, 0.55f);
         state.LastPencilKind = s.LastPencilKind;
         state.LastPaintBrushKind = s.LastPaintBrushKind;
         state.ActiveBrush = s.LastPencilKind;
-        state.BrushNibAngleDegrees = s.BrushNibAngleDegrees;
-        state.BrushSoftness = s.BrushSoftness;
-        state.BrushTexture = s.BrushTexture;
-        state.PaintBrushFlow = s.PaintBrushFlow;
+        state.BrushNibAngleDegrees = SafeClamp(s.BrushNibAngleDegrees, 0f, 90f, 45f);
+        state.BrushSoftness = SafeClamp(s.BrushSoftness, 0.1f, 1f, 0.65f);
+        state.BrushTexture = SafeClamp(s.BrushTexture, 0.1f, 1f, 0.65f);
+        state.PaintBrushFlow = SafeClamp(s.PaintBrushFlow, 0.15f, 1f, 0.80f);
 
         state.CounterFormat = s.CounterFormat;
         state.CounterAutoIncrement = s.CounterAutoIncrement;
         state.CounterContainerShape = s.CounterContainerShape;
         state.StampVisualStyle = s.StampVisualStyle;
         state.CustomStampText = s.CustomStampText;
-        state.StampDefaultTiltDegrees = s.StampDefaultTiltDegrees;
-        state.StampScale = s.StampScale;
+        state.StampDefaultTiltDegrees = SafeClamp(s.StampDefaultTiltDegrees, -45f, 45f, 0f);
+        state.StampScale = SafeClamp(s.StampScale, 0.6f, 2.2f, 1.0f);
         state.ActiveVectorMark = s.ActiveVectorMark;
         state.MarkFrameStyle = s.MarkFrameStyle;
-        state.MarkScale = s.MarkScale;
+        state.MarkScale = SafeClamp(s.MarkScale, 0.6f, 2.2f, 1.0f);
         state.RedactMode = s.RedactMode;
         state.RedactShape = s.RedactShape;
-        state.RedactStrength = s.RedactStrength;
-        state.RedactCornerRadius = s.RedactCornerRadius;
+        state.RedactStrength = SafeClamp(s.RedactStrength, 4f, 40f, 14f);
+        state.RedactCornerRadius = SafeClamp(s.RedactCornerRadius, 0f, 32f, 8f);
         state.RedactShowBorder = s.RedactShowBorder;
         state.RedactSolidOverlay = s.RedactSolidOverlay;
         state.RedactLiveCapture = s.RedactLiveCapture;
@@ -193,11 +207,14 @@ public static class SettingsStore
             UseSystemAccentColor = state.UseSystemAccentColor,
             IsObsStealthEnabled = state.IsObsStealthEnabled,
             IsWindowPinEnabled = state.IsWindowPinEnabled,
+            IsGamingSafeModeEnabled = state.IsGamingSafeModeEnabled,
+            IsCompactDockEnabled = state.IsCompactDockEnabled,
             SmoothAnimationsEnabled = state.SmoothAnimationsEnabled,
             ArrowheadStyle = state.ArrowheadStyle,
             IsToolbarVertical = state.IsToolbarVertical,
             ToolbarLeft = toolbarLeft,
             ToolbarTop = toolbarTop,
+            CustomKeyBindings = state.KeyBindings.ExportToMap(),
 
             LastPencilKind = state.LastPencilKind,
             LastPaintBrushKind = state.LastPaintBrushKind,

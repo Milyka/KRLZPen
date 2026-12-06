@@ -4,18 +4,18 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
+using KRLZPen.Core.Diagnostics;
 using KRLZPen.Core.Localization;
 using KRLZPen.Core.Online;
-using KRLZPen.Rendering;
 
 namespace KRLZPen.UI.Popovers;
 
 /// <summary>
 /// Fluent Frosted Glass Online Account, Friends & Live Collaborative Screen-Lobby Popover:
 /// - Browser Sign-In (Google / Email via secure 127.0.0.1 POST callback) + inline Email/Password sign-in
-/// - Profile tag (Name#0000), incoming lobby invites, quick Friends list
-/// - Create / Join live screen-share lobby, select target monitor for friends' drawings
-/// - Full Host Controls: Private room, Lock drawing for all, per-guest Mute / Clear / Kick, Invite Friend
+/// - Profile tag (Name#0000), live incoming lobby invites + friends list
+/// - Create / Join live screen-share lobby (joining as guest automatically launches GuestLobbyWindow!)
+/// - Full Host Controls: Private room, Lock drawing for all, per-guest Mute / Clear / Kick / Re-invite
 /// </summary>
 public sealed class OnlinePopoverView : Border
 {
@@ -24,31 +24,43 @@ public sealed class OnlinePopoverView : Border
     private readonly Window _overlayWindow;
     private readonly Action _onRefreshSelf;
     private readonly Action _onRefreshToolbar;
+    private readonly Action? _onGuestLobbyJoined;
 
     private readonly StackPanel _root;
     private readonly StackPanel _asyncSection = new();
     private TextBlock? _statusText;
     private string _renderedRosterSignature = string.Empty;
+    private bool _isUnloaded;
 
     public OnlinePopoverView(
         OnlineAuthService auth,
         LobbySyncService lobby,
         Window overlayWindow,
         Action onRefreshSelf,
-        Action onRefreshToolbar)
+        Action onRefreshToolbar,
+        Action? onGuestLobbyJoined = null)
     {
         _auth = auth;
         _lobby = lobby;
         _overlayWindow = overlayWindow;
         _onRefreshSelf = onRefreshSelf;
         _onRefreshToolbar = onRefreshToolbar;
+        _onGuestLobbyJoined = onGuestLobbyJoined;
 
-        _root = new StackPanel { Width = 296 };
+        _root = new StackPanel { Width = 300 };
         BuildUi();
         _renderedRosterSignature = ComputeLobbySignature();
 
-        Loaded += (_, _) => _lobby.LobbyStateChanged += OnLiveLobbyUpdated;
-        Unloaded += (_, _) => _lobby.LobbyStateChanged -= OnLiveLobbyUpdated;
+        Loaded += (_, _) =>
+        {
+            _isUnloaded = false;
+            _lobby.LobbyStateChanged += OnLiveLobbyUpdated;
+        };
+        Unloaded += (_, _) =>
+        {
+            _isUnloaded = true;
+            _lobby.LobbyStateChanged -= OnLiveLobbyUpdated;
+        };
 
         Child = new ScrollViewer
         {
@@ -64,18 +76,42 @@ public sealed class OnlinePopoverView : Border
         if (!_lobby.IsConnected || _lobby.Meta is null)
             return "disconnected";
         string membersKey = string.Join(",", _lobby.Members.Select(m => $"{m.Uid}:{(_lobby.MutedMap.TryGetValue(m.Uid, out bool b) && b ? 1 : 0)}"));
-        return $"{_lobby.Meta.Code}|{_lobby.Meta.IsPrivate}|{_lobby.Meta.GlobalDrawLocked}|{membersKey}";
+        string kickedKey = string.Join(",", _lobby.KickedMembers.Select(k => k.Uid));
+        return $"{_lobby.Meta.Code}|{_lobby.Meta.IsPrivate}|{_lobby.Meta.GlobalDrawLocked}|{membersKey}|{kickedKey}";
     }
 
     private void OnLiveLobbyUpdated()
     {
-        if (!_lobby.IsConnected)
+        if (_isUnloaded || !IsLoaded || !_lobby.IsConnected)
             return;
+
         string sig = ComputeLobbySignature();
         if (sig == _renderedRosterSignature)
             return;
         _renderedRosterSignature = sig;
-        Dispatcher.BeginInvoke(_onRefreshSelf);
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (!_isUnloaded && IsLoaded)
+                _onRefreshSelf();
+        });
+    }
+
+    private void SafeRunAsync(Func<Task> action)
+    {
+        _ = RunGuardedAsync(action);
+    }
+
+    private async Task RunGuardedAsync(Func<Task> action)
+    {
+        try
+        {
+            await action();
+        }
+        catch (Exception ex)
+        {
+            CrashLogger.LogException("OnlinePopoverView", ex);
+            _ = Dispatcher.BeginInvoke(() => SetStatus(ex.Message, isError: true));
+        }
     }
 
     private void BuildUi()
@@ -114,7 +150,7 @@ public sealed class OnlinePopoverView : Border
 
         var browserBtn = MakePrimaryButton(
             _auth.IsAwaitingBrowserLogin ? L.T("online.waiting_browser") : L.T("online.signin_browser"),
-            async () =>
+            () => SafeRunAsync(async () =>
             {
                 if (_auth.IsAwaitingBrowserLogin)
                 {
@@ -133,28 +169,17 @@ public sealed class OnlinePopoverView : Border
                 {
                     SetStatus(err ?? L.T("online.err_auth"), isError: true);
                 }
-            });
+            }));
         card.Children.Add(browserBtn);
 
         card.Children.Add(PopoverUi.MakeDivider(new Thickness(0, 8, 0, 8)));
 
         card.Children.Add(PopoverUi.MakeSubLabel(L.T("online.email_or"), new Thickness(0, 0, 0, 4)));
 
-        var emailBox = MakeInputBox("you@example.com");
-        var passBox = new PasswordBox
-        {
-            Height = 28,
-            Padding = new Thickness(7, 4, 7, 4),
-            Margin = new Thickness(0, 4, 0, 6),
-            FontFamily = PopoverUi.FluentFont,
-            FontSize = 11.5,
-            Background = PopoverUi.SurfaceSubtle,
-            Foreground = PopoverUi.TextPrimary,
-            BorderBrush = PopoverUi.BorderSubtle,
-            BorderThickness = new Thickness(1)
-        };
+        var (emailWrap, emailBox) = MakeLabeledInputBox("you@example.com");
+        var (passWrap, passBox) = MakeLabeledPasswordBox(L.IsRussian ? "Пароль" : "Password");
 
-        var emailBtn = MakeSecondaryButton(L.T("online.signin_email"), async () =>
+        var emailBtn = MakeSecondaryButton(L.T("online.signin_email"), () => SafeRunAsync(async () =>
         {
             if (string.IsNullOrWhiteSpace(emailBox.Text) || string.IsNullOrEmpty(passBox.Password))
             {
@@ -172,10 +197,10 @@ public sealed class OnlinePopoverView : Border
             {
                 SetStatus(err ?? L.T("online.err_auth"), isError: true);
             }
-        });
+        }));
 
-        card.Children.Add(emailBox);
-        card.Children.Add(passBox);
+        card.Children.Add(emailWrap);
+        card.Children.Add(passWrap);
         card.Children.Add(emailBtn);
 
         _statusText = MakeStatusLabel();
@@ -197,13 +222,14 @@ public sealed class OnlinePopoverView : Border
 
         // 1. Account Header Card
         var profileRow = new DockPanel();
-        var signOutBtn = PopoverUi.CreatePillToggle(L.T("online.signout"), false, () =>
+        var signOutBtn = PopoverUi.CreatePillToggle(L.T("online.signout"), false, () => SafeRunAsync(async () =>
         {
-            _ = _lobby.DisconnectAsync(deleteIfHost: false);
+            // Disconnect cleanly BEFORE nulling the session so RTDB cleanup still has a valid token!
+            await _lobby.DisconnectAsync(deleteIfHost: false);
             _auth.SignOut();
             _onRefreshToolbar();
             _onRefreshSelf();
-        }, minWidth: 52);
+        }), minWidth: 52);
         signOutBtn.Height = 22;
         DockPanel.SetDock(signOutBtn, Dock.Right);
         profileRow.Children.Add(signOutBtn);
@@ -241,8 +267,8 @@ public sealed class OnlinePopoverView : Border
         var createStack = new StackPanel();
         createStack.Children.Add(PopoverUi.MakeSubLabel(L.T("online.create_lobby"), new Thickness(0, 0, 0, 4)));
 
-        var titleBox = MakeInputBox(L.T("online.lobby_title_hint"));
-        createStack.Children.Add(titleBox);
+        var (titleWrap, titleBox) = MakeLabeledInputBox(L.T("online.lobby_title_hint"));
+        createStack.Children.Add(titleWrap);
 
         var privCheck = new CheckBox
         {
@@ -256,7 +282,7 @@ public sealed class OnlinePopoverView : Border
         createStack.Children.Add(privCheck);
 
         Button? createBtn = null;
-        createBtn = MakePrimaryButton(L.T("online.create_btn"), async () =>
+        createBtn = MakePrimaryButton(L.T("online.create_btn"), () => SafeRunAsync(async () =>
         {
             if (createBtn is not null) createBtn.IsEnabled = false;
             SetStatus("...", isError: false);
@@ -271,34 +297,37 @@ public sealed class OnlinePopoverView : Border
                 if (createBtn is not null) createBtn.IsEnabled = true;
                 SetStatus(err ?? "Error", isError: true);
             }
-        });
+        }));
         createStack.Children.Add(createBtn);
         _root.Children.Add(PopoverUi.MakeSectionCard(createStack, new Thickness(0, 0, 0, 6)));
 
-        // 3. Join / Sync Overlay by Code
+        // 3. Join Friend's Lobby by Code (launches dedicated GuestLobbyWindow!)
         var joinStack = new StackPanel();
         joinStack.Children.Add(PopoverUi.MakeSubLabel(L.T("online.join_code"), new Thickness(0, 0, 0, 4)));
         var joinRow = new DockPanel();
-        var codeBox = MakeInputBox("AB12CD");
+        var (codeWrap, codeBox) = MakeLabeledInputBox("AB12CD");
         codeBox.CharacterCasing = CharacterCasing.Upper;
-        var joinBtn = MakeSecondaryButton(L.T("online.join_btn"), async () =>
+        var joinBtn = MakeSecondaryButton(L.T("online.join_btn"), () => SafeRunAsync(async () =>
         {
             var (ok, reason) = await _lobby.JoinLobbyAsync(codeBox.Text);
             if (ok)
             {
                 _onRefreshToolbar();
-                _onRefreshSelf();
+                if (_lobby.IsGuest && _onGuestLobbyJoined is not null)
+                    _onGuestLobbyJoined();
+                else
+                    _onRefreshSelf();
             }
             else
             {
                 SetStatus(TranslateJoinReason(reason), isError: true);
             }
-        });
+        }));
         joinBtn.Width = 74;
         joinBtn.Margin = new Thickness(6, 0, 0, 0);
         DockPanel.SetDock(joinBtn, Dock.Right);
         joinRow.Children.Add(joinBtn);
-        joinRow.Children.Add(codeBox);
+        joinRow.Children.Add(codeWrap);
         joinStack.Children.Add(joinRow);
         _root.Children.Add(PopoverUi.MakeSectionCard(joinStack, new Thickness(0, 0, 0, 6)));
 
@@ -367,7 +396,6 @@ public sealed class OnlinePopoverView : Border
         headRow.Children.Add(titleStack);
         topStack.Children.Add(headRow);
 
-        // Action pills: Copy Code | Copy Link | Open Web Screen Share
         var btnRow = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
         btnRow.Children.Add(PopoverUi.CreatePillToggle(L.T("online.copy_code"), false, () =>
         {
@@ -413,7 +441,7 @@ public sealed class OnlinePopoverView : Border
             _root.Children.Add(PopoverUi.CreateActionRowButton(
                 L.T("online.private_only"),
                 lockIcon,
-                async () => { await _lobby.SetPrivacyAsync(!meta.IsPrivate); _onRefreshSelf(); },
+                () => SafeRunAsync(async () => { await _lobby.SetPrivacyAsync(!meta.IsPrivate); _onRefreshSelf(); }),
                 isActive: meta.IsPrivate,
                 trailingText: meta.IsPrivate ? L.T("common.on") : L.T("common.off")));
 
@@ -421,7 +449,7 @@ public sealed class OnlinePopoverView : Border
             _root.Children.Add(PopoverUi.CreateActionRowButton(
                 L.T("online.lock_all"),
                 muteAllIcon,
-                async () => { await _lobby.SetGlobalDrawLockedAsync(!meta.GlobalDrawLocked); _onRefreshSelf(); },
+                () => SafeRunAsync(async () => { await _lobby.SetGlobalDrawLockedAsync(!meta.GlobalDrawLocked); _onRefreshSelf(); }),
                 isActive: meta.GlobalDrawLocked,
                 trailingText: meta.GlobalDrawLocked ? L.T("common.on") : L.T("common.off")));
 
@@ -429,7 +457,7 @@ public sealed class OnlinePopoverView : Border
             _root.Children.Add(PopoverUi.CreateActionRowButton(
                 L.T("online.clear_remote"),
                 clearIcon,
-                async () => { await _lobby.ClearAllStrokesAsync(); }));
+                () => SafeRunAsync(() => _lobby.ClearAllStrokesAsync())));
         }
 
         // 4. Participants List
@@ -445,22 +473,19 @@ public sealed class OnlinePopoverView : Border
             if (isHost && !memberIsHost)
             {
                 var actions = new StackPanel { Orientation = Orientation.Horizontal };
-                var muteBtn = PopoverUi.CreatePillToggle(muted ? L.T("online.unmute") : L.T("online.mute"), muted, async () =>
+                var muteBtn = PopoverUi.CreatePillToggle(muted ? L.T("online.unmute") : L.T("online.mute"), muted, () => SafeRunAsync(async () =>
                 {
                     await _lobby.SetMemberMutedAsync(member.Uid, !muted);
                     _onRefreshSelf();
-                }, minWidth: 44);
+                }), minWidth: 44);
                 muteBtn.Height = 22;
-                var clearBtn = PopoverUi.CreatePillToggle("✕", false, async () =>
-                {
-                    await _lobby.ClearStrokesByAuthorAsync(member.Uid);
-                }, L.T("online.clear_guest"), minWidth: 24);
+                var clearBtn = PopoverUi.CreatePillToggle("✕", false, () => SafeRunAsync(() => _lobby.ClearStrokesByAuthorAsync(member.Uid)), L.T("online.clear_guest"), minWidth: 24);
                 clearBtn.Height = 22;
-                var kickBtn = PopoverUi.CreatePillToggle(L.T("online.kick"), false, async () =>
+                var kickBtn = PopoverUi.CreatePillToggle(L.T("online.kick"), false, () => SafeRunAsync(async () =>
                 {
                     await _lobby.KickMemberAsync(member);
                     _onRefreshSelf();
-                }, minWidth: 42);
+                }), minWidth: 42);
                 kickBtn.Height = 22;
                 kickBtn.Foreground = PopoverUi.Danger;
 
@@ -491,11 +516,40 @@ public sealed class OnlinePopoverView : Border
             _root.Children.Add(PopoverUi.MakeSectionCard(row, new Thickness(0, 2, 0, 2), new Thickness(8, 5, 6, 5)));
         }
 
+        // Kicked Guests list (Host can re-invite directly!)
+        if (isHost && _lobby.KickedMembers.Count > 0)
+        {
+            _root.Children.Add(PopoverUi.MakeDivider(new Thickness(0, 5, 0, 5)));
+            _root.Children.Add(PopoverUi.MakeSubLabel(L.IsRussian ? "Кикнутые (можно вернуть)" : "Kicked (can re-invite)", new Thickness(2, 0, 0, 3)));
+            foreach (var km in _lobby.KickedMembers)
+            {
+                var kRow = new DockPanel();
+                var reinvBtn = PopoverUi.CreatePillToggle(L.IsRussian ? "Вернуть" : "Re-invite", false, () => SafeRunAsync(async () =>
+                {
+                    await _lobby.InviteUserByUidAsync(km.Uid, sendFirestoreBanner: true);
+                    SetStatus(L.F("online.invited_toast", km.DisplayName), isError: false);
+                }), minWidth: 64);
+                reinvBtn.Height = 22;
+                DockPanel.SetDock(reinvBtn, Dock.Right);
+                kRow.Children.Add(reinvBtn);
+                kRow.Children.Add(new TextBlock
+                {
+                    Text = km.DisplayName,
+                    FontFamily = PopoverUi.FluentFont,
+                    FontSize = 11,
+                    Foreground = PopoverUi.Danger,
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+                _root.Children.Add(PopoverUi.MakeSectionCard(kRow, new Thickness(0, 2, 0, 2), new Thickness(8, 5, 6, 5)));
+            }
+        }
+
         // 5. Async Invite Friends section (Host only)
         if (isHost)
         {
             _root.Children.Add(_asyncSection);
             _ = LoadInvitesAndFriendsAsync(activeLobbyMode: true);
+            _ = _lobby.RefreshKickedListForHostAsync();
         }
 
         _statusText = MakeStatusLabel();
@@ -507,12 +561,12 @@ public sealed class OnlinePopoverView : Border
         _root.Children.Add(PopoverUi.CreateActionRowButton(
             isHost ? L.T("online.close_lobby") : L.T("online.leave_lobby"),
             leaveIcon,
-            async () =>
+            () => SafeRunAsync(async () =>
             {
                 await _lobby.DisconnectAsync(deleteIfHost: isHost);
                 _onRefreshToolbar();
                 _onRefreshSelf();
-            }));
+            })));
     }
 
     private void BuildMonitorPickerCard()
@@ -547,8 +601,10 @@ public sealed class OnlinePopoverView : Border
             if (activeLobbyMode)
             {
                 var friends = await _auth.FetchFriendsAsync();
+                if (_isUnloaded) return;
                 Dispatcher.Invoke(() =>
                 {
+                    if (_isUnloaded) return;
                     _asyncSection.Children.Clear();
                     if (friends.Count == 0) return;
 
@@ -562,11 +618,11 @@ public sealed class OnlinePopoverView : Border
                         var invBtn = PopoverUi.CreatePillToggle(
                             inLobby ? L.T("online.in_lobby") : L.T("online.invite"),
                             false,
-                            async () =>
+                            () => SafeRunAsync(async () =>
                             {
                                 bool sent = await _lobby.InviteFriendAsync(fr);
                                 SetStatus(sent ? L.F("online.invited_toast", fr.DisplayName) : "Error", !sent);
-                            },
+                            }),
                             minWidth: 58);
                         invBtn.Height = 22;
                         invBtn.IsEnabled = !inLobby;
@@ -587,63 +643,95 @@ public sealed class OnlinePopoverView : Border
             }
             else
             {
-                var invites = await _auth.FetchLobbyInvitesAsync();
+                var invitesTask = _auth.FetchLobbyInvitesAsync();
+                var friendsTask = _auth.FetchFriendsAsync();
+                await Task.WhenAll(invitesTask, friendsTask);
+                if (_isUnloaded) return;
+
+                var invites = invitesTask.Result;
+                var friends = friendsTask.Result;
+
                 Dispatcher.Invoke(() =>
                 {
+                    if (_isUnloaded) return;
                     _asyncSection.Children.Clear();
-                    if (invites.Count == 0) return;
 
-                    _asyncSection.Children.Add(PopoverUi.MakeSubLabel(L.T("online.incoming_invites"), new Thickness(2, 4, 0, 3)));
-                    foreach (var inv in invites)
+                    if (invites.Count > 0)
                     {
-                        var row = new DockPanel();
-                        var actions = new StackPanel { Orientation = Orientation.Horizontal };
-                        var joinBtn = PopoverUi.CreatePillToggle(L.T("online.join_btn"), true, async () =>
+                        _asyncSection.Children.Add(PopoverUi.MakeSubLabel(L.T("online.incoming_invites"), new Thickness(2, 4, 0, 3)));
+                        foreach (var inv in invites)
                         {
-                            var (ok, reason) = await _lobby.JoinLobbyAsync(inv.LobbyCode);
-                            if (ok)
+                            var row = new DockPanel();
+                            var actions = new StackPanel { Orientation = Orientation.Horizontal };
+                            var joinBtn = PopoverUi.CreatePillToggle(L.T("online.join_btn"), true, () => SafeRunAsync(async () =>
+                            {
+                                var (ok, reason) = await _lobby.JoinLobbyAsync(inv.LobbyCode);
+                                if (ok)
+                                {
+                                    await _auth.DismissLobbyInviteAsync(inv.InviteId);
+                                    _onRefreshToolbar();
+                                    if (_lobby.IsGuest && _onGuestLobbyJoined is not null)
+                                        _onGuestLobbyJoined();
+                                    else
+                                        _onRefreshSelf();
+                                }
+                                else
+                                {
+                                    SetStatus(TranslateJoinReason(reason), isError: true);
+                                }
+                            }), minWidth: 46);
+                            joinBtn.Height = 22;
+
+                            var dismissBtn = PopoverUi.CreatePillToggle("✕", false, () => SafeRunAsync(async () =>
                             {
                                 await _auth.DismissLobbyInviteAsync(inv.InviteId);
-                                _onRefreshToolbar();
                                 _onRefreshSelf();
-                            }
-                            else
+                            }), minWidth: 24);
+                            dismissBtn.Height = 22;
+
+                            actions.Children.Add(joinBtn);
+                            actions.Children.Add(dismissBtn);
+                            DockPanel.SetDock(actions, Dock.Right);
+                            row.Children.Add(actions);
+
+                            var info = new StackPanel();
+                            info.Children.Add(new TextBlock
                             {
-                                SetStatus(TranslateJoinReason(reason), isError: true);
-                            }
-                        }, minWidth: 46);
-                        joinBtn.Height = 22;
+                                Text = $"{inv.HostName} → {inv.LobbyCode}",
+                                FontFamily = PopoverUi.FluentFont,
+                                FontSize = 11,
+                                FontWeight = FontWeights.SemiBold,
+                                Foreground = PopoverUi.TextPrimary
+                            });
+                            info.Children.Add(new TextBlock
+                            {
+                                Text = inv.LobbyTitle,
+                                FontFamily = PopoverUi.FluentFont,
+                                FontSize = 10,
+                                Foreground = PopoverUi.TextMuted
+                            });
+                            row.Children.Add(info);
+                            _asyncSection.Children.Add(PopoverUi.MakeSectionCard(row, new Thickness(0, 2, 0, 4), new Thickness(8, 6, 6, 6)));
+                        }
+                    }
 
-                        var dismissBtn = PopoverUi.CreatePillToggle("✕", false, async () =>
+                    if (friends.Count > 0)
+                    {
+                        _asyncSection.Children.Add(PopoverUi.MakeSubLabel(
+                            L.IsRussian ? $"Друзья ({friends.Count})" : $"Friends ({friends.Count})",
+                            new Thickness(2, 6, 0, 3)));
+                        foreach (var fr in friends.Take(6))
                         {
-                            await _auth.DismissLobbyInviteAsync(inv.InviteId);
-                            _onRefreshSelf();
-                        }, minWidth: 24);
-                        dismissBtn.Height = 22;
-
-                        actions.Children.Add(joinBtn);
-                        actions.Children.Add(dismissBtn);
-                        DockPanel.SetDock(actions, Dock.Right);
-                        row.Children.Add(actions);
-
-                        var info = new StackPanel();
-                        info.Children.Add(new TextBlock
-                        {
-                            Text = $"{inv.HostName} → {inv.LobbyCode}",
-                            FontFamily = PopoverUi.FluentFont,
-                            FontSize = 11,
-                            FontWeight = FontWeights.SemiBold,
-                            Foreground = PopoverUi.TextPrimary
-                        });
-                        info.Children.Add(new TextBlock
-                        {
-                            Text = inv.LobbyTitle,
-                            FontFamily = PopoverUi.FluentFont,
-                            FontSize = 10,
-                            Foreground = PopoverUi.TextMuted
-                        });
-                        row.Children.Add(info);
-                        _asyncSection.Children.Add(PopoverUi.MakeSectionCard(row, new Thickness(0, 2, 0, 4), new Thickness(8, 6, 6, 6)));
+                            var fRow = new TextBlock
+                            {
+                                Text = $"• {fr.DisplayName}  ({fr.Handle})",
+                                FontFamily = PopoverUi.FluentFont,
+                                FontSize = 11,
+                                Foreground = PopoverUi.TextSecondary,
+                                Margin = new Thickness(4, 1, 0, 2)
+                            };
+                            _asyncSection.Children.Add(fRow);
+                        }
                     }
                 });
             }
@@ -669,9 +757,10 @@ public sealed class OnlinePopoverView : Border
         _ => L.T("online.err_not_found")
     };
 
-    private static TextBox MakeInputBox(string placeholder)
+    private static (Grid Container, TextBox Box) MakeLabeledInputBox(string placeholder)
     {
-        return new TextBox
+        var grid = new Grid();
+        var tb = new TextBox
         {
             Height = 28,
             Padding = new Thickness(7, 4, 7, 4),
@@ -681,9 +770,53 @@ public sealed class OnlinePopoverView : Border
             Foreground = PopoverUi.TextPrimary,
             CaretBrush = PopoverUi.Accent,
             BorderBrush = PopoverUi.BorderSubtle,
-            BorderThickness = new Thickness(1),
-            ToolTip = placeholder
+            BorderThickness = new Thickness(1)
         };
+        var hint = new TextBlock
+        {
+            Text = placeholder,
+            FontFamily = PopoverUi.FluentFont,
+            FontSize = 11,
+            Foreground = PopoverUi.TextMuted,
+            Margin = new Thickness(9, 0, 6, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            IsHitTestVisible = false
+        };
+        tb.TextChanged += (_, _) => hint.Visibility = string.IsNullOrEmpty(tb.Text) ? Visibility.Visible : Visibility.Collapsed;
+        grid.Children.Add(tb);
+        grid.Children.Add(hint);
+        return (grid, tb);
+    }
+
+    private static (Grid Container, PasswordBox Box) MakeLabeledPasswordBox(string placeholder)
+    {
+        var grid = new Grid { Margin = new Thickness(0, 4, 0, 6) };
+        var pb = new PasswordBox
+        {
+            Height = 28,
+            Padding = new Thickness(7, 4, 7, 4),
+            FontFamily = PopoverUi.FluentFont,
+            FontSize = 11.5,
+            Background = PopoverUi.SurfaceSubtle,
+            Foreground = PopoverUi.TextPrimary,
+            CaretBrush = PopoverUi.Accent,
+            BorderBrush = PopoverUi.BorderSubtle,
+            BorderThickness = new Thickness(1)
+        };
+        var hint = new TextBlock
+        {
+            Text = placeholder,
+            FontFamily = PopoverUi.FluentFont,
+            FontSize = 11,
+            Foreground = PopoverUi.TextMuted,
+            Margin = new Thickness(9, 0, 6, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            IsHitTestVisible = false
+        };
+        pb.PasswordChanged += (_, _) => hint.Visibility = pb.Password.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        grid.Children.Add(pb);
+        grid.Children.Add(hint);
+        return (grid, pb);
     }
 
     private static TextBlock MakeStatusLabel() => new()

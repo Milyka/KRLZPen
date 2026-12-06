@@ -118,6 +118,7 @@ public enum ToolType
 
     // Marks & Stamps
     Stamp,
+    CustomStamp,
     Checkmark,
     Cross,
     Question,
@@ -350,7 +351,7 @@ public static class ToolTypeExtensions
         tool.IsLineBasedShape() || tool.IsGeometricShape();
 
     public static bool IsMarkTool(this ToolType tool) => tool is
-        ToolType.Stamp or ToolType.Checkmark or ToolType.Cross or
+        ToolType.Stamp or ToolType.CustomStamp or ToolType.Checkmark or ToolType.Cross or
         ToolType.Question or ToolType.Exclamation or ToolType.StarPin or
         ToolType.BlurRedact;
 
