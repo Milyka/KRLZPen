@@ -431,10 +431,11 @@ public static class ToolPopovers
 
         var grid = new WrapPanel { Orientation = Orientation.Horizontal };
 
+        var kb = state.KeyBindings;
         bool laserActive = state.IsDrawMode && state.ActiveTool == ToolType.Laser;
         grid.Children.Add(PopoverUi.CreateCircularToolButton(
             IconFactory.CreateToolIcon(ToolType.Laser, laserActive ? PopoverUi.TextPrimary : ShapeIconMono, 16),
-            L.T("pres.laser_tip"),
+            $"{(L.IsRussian ? "Лазерная указка" : "Laser Pointer")} [{kb.GetDisplay(HotkeyAction.ToolLaser)}]",
             laserActive,
             () =>
             {
@@ -445,7 +446,7 @@ public static class ToolPopovers
 
         grid.Children.Add(PopoverUi.CreateCircularToolButton(
             IconFactory.CreateSpotlightIcon(state.IsSpotlightActive ? PopoverUi.TextPrimary : ShapeIconMono, 16),
-            L.T("pres.spotlight_tip"),
+            $"{(L.IsRussian ? "Прожектор" : "Spotlight")} [{kb.GetDisplay(HotkeyAction.ToggleSpotlight)}]",
             state.IsSpotlightActive,
             () =>
             {
@@ -456,7 +457,7 @@ public static class ToolPopovers
 
         grid.Children.Add(PopoverUi.CreateCircularToolButton(
             IconFactory.CreateZoomIcon(state.IsZoomActive ? PopoverUi.TextPrimary : ShapeIconMono, 16),
-            L.T("pres.zoom_tip"),
+            $"{(L.IsRussian ? "Лупа" : "Magnifier")} [{kb.GetDisplay(HotkeyAction.ToggleZoom)}]",
             state.IsZoomActive,
             () =>
             {

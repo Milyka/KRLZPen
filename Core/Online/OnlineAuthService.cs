@@ -27,7 +27,16 @@ public sealed class OnlineAuthService : IDisposable
 
     public OnlineSession? CurrentSession { get; private set; }
     public bool IsSignedIn => CurrentSession is not null && !string.IsNullOrEmpty(CurrentSession.Uid);
-    public bool IsAwaitingBrowserLogin => _browserLoginCts is not null && !_browserLoginCts.IsCancellationRequested;
+    public bool IsAwaitingBrowserLogin
+    {
+        get
+        {
+            var cts = _browserLoginCts;
+            if (cts is null) return false;
+            try { return !cts.IsCancellationRequested; }
+            catch (ObjectDisposedException) { return false; }
+        }
+    }
 
     public event Action? SessionChanged;
 
@@ -62,14 +71,15 @@ public sealed class OnlineAuthService : IDisposable
                 return;
 
             CurrentSession = session;
-            string? token = await GetValidIdTokenAsync(forceRefresh: false, ct: ct);
+            string? token = await GetValidIdTokenAsync(forceRefresh: false, ct: ct).ConfigureAwait(false);
             if (string.IsNullOrEmpty(token))
             {
-                CurrentSession = null;
+                if (ReferenceEquals(CurrentSession, session))
+                    CurrentSession = null;
                 return;
             }
 
-            await RefreshUserProfileFromFirestoreAsync(ct);
+            await RefreshUserProfileFromFirestoreAsync(ct).ConfigureAwait(false);
             SessionChanged?.Invoke();
         }
         catch (OperationCanceledException)
@@ -79,7 +89,6 @@ public sealed class OnlineAuthService : IDisposable
         catch (Exception ex)
         {
             CrashLogger.LogException("OnlineAuthService.TryRestoreSessionAsync", ex);
-            CurrentSession = null;
         }
     }
 
@@ -113,12 +122,16 @@ public sealed class OnlineAuthService : IDisposable
             int expiresIn = int.TryParse(root.GetProperty("expiresIn").GetString(), out int sec) ? sec : 3500;
             string respEmail = root.TryGetProperty("email", out var em) ? (em.GetString() ?? email.Trim()) : email.Trim();
 
+            string localPart = respEmail.Split('@')[0].Trim();
+            if (string.IsNullOrEmpty(localPart)) localPart = "User";
+            if (localPart.Length > 40) localPart = localPart[..40];
+
             CurrentSession = new OnlineSession
             {
                 Uid = uid,
                 Email = respEmail,
-                DisplayName = respEmail.Split('@')[0],
-                Handle = respEmail.Split('@')[0],
+                DisplayName = localPart,
+                Handle = localPart,
                 IdToken = idToken,
                 RefreshToken = refreshToken,
                 ExpiresAtUtc = DateTimeOffset.UtcNow.AddSeconds(Math.Max(60, expiresIn - 120))
@@ -306,7 +319,6 @@ public sealed class OnlineAuthService : IDisposable
                         await ctx.Response.OutputStream.WriteAsync(okBytes, cts.Token);
                         ctx.Response.Close();
 
-                        SessionChanged?.Invoke();
                         return (true, null);
                     }
                     catch (OperationCanceledException)
@@ -424,7 +436,7 @@ public sealed class OnlineAuthService : IDisposable
             return session.IdToken;
         }
 
-        await _refreshLock.WaitAsync(ct);
+        await _refreshLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             session = CurrentSession;
@@ -450,12 +462,28 @@ public sealed class OnlineAuthService : IDisposable
             using var resp = await _http.PostAsync(
                 $"https://securetoken.googleapis.com/v1/token?key={OnlineConfig.FirebaseApiKey}",
                 content,
-                ct);
+                ct).ConfigureAwait(false);
 
             if (!resp.IsSuccessStatusCode)
+            {
+                string errBody = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                if (resp.StatusCode == HttpStatusCode.BadRequest &&
+                    (errBody.Contains("INVALID_REFRESH_TOKEN", StringComparison.OrdinalIgnoreCase) ||
+                     errBody.Contains("USER_DISABLED", StringComparison.OrdinalIgnoreCase) ||
+                     errBody.Contains("TOKEN_EXPIRED", StringComparison.OrdinalIgnoreCase) ||
+                     errBody.Contains("USER_NOT_FOUND", StringComparison.OrdinalIgnoreCase)))
+                {
+                    if (ReferenceEquals(CurrentSession, session))
+                    {
+                        CurrentSession = null;
+                        try { if (File.Exists(SessionFilePath)) File.Delete(SessionFilePath); } catch { }
+                        SessionChanged?.Invoke();
+                    }
+                }
                 return null;
+            }
 
-            string body = await resp.Content.ReadAsStringAsync(ct);
+            string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(body);
             var root = doc.RootElement;
             session.IdToken = root.GetProperty("id_token").GetString() ?? "";

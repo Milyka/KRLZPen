@@ -92,7 +92,7 @@ public sealed class CanvasRenderer
             zoomCaptureBitmap.Handle != IntPtr.Zero && !zoomCaptureBitmap.IsNull &&
             zoomCaptureBitmap.Width > 0 && zoomCaptureBitmap.Height > 0)
         {
-            DrawMagnifierLens(canvas, layers, previewItem, cursorLogical, zoomCaptureBitmap, zoomFactor);
+            DrawMagnifierLens(canvas, layers, previewItem, cursorLogical, zoomCaptureBitmap, zoomFactor, backdropMode);
         }
 
         if (isEyedropperActive)
@@ -1171,11 +1171,13 @@ public sealed class CanvasRenderer
         }
 
         float cx = x;
-        for (int i = 0; i < line.Length; i++)
+        for (int i = 0; i < line.Length; )
         {
-            string ch = line.Substring(i, 1);
+            int len = (char.IsHighSurrogate(line[i]) && i + 1 < line.Length && char.IsLowSurrogate(line[i + 1])) ? 2 : 1;
+            string ch = line.Substring(i, len);
             canvas.DrawText(ch, cx, y, font, paint);
             cx += font.MeasureText(ch) + letterSpacing;
+            i += len;
         }
     }
 
@@ -1225,10 +1227,11 @@ public sealed class CanvasRenderer
             Color = new SKColor(255, 255, 255, item.Opacity)
         };
 
-        if (item.TintWithBrushColor)
-        {
-            paint.ColorFilter = SKColorFilter.CreateBlendMode(item.Color.WithAlpha(item.Opacity), SKBlendMode.SrcIn);
-        }
+        using var colorFilter = item.TintWithBrushColor
+            ? SKColorFilter.CreateBlendMode(item.Color.WithAlpha(255), SKBlendMode.SrcIn)
+            : null;
+        if (colorFilter is not null)
+            paint.ColorFilter = colorFilter;
 
         canvas.DrawImage(img, r, sampling, paint);
     }
@@ -1951,7 +1954,8 @@ public sealed class CanvasRenderer
         CanvasItem? previewItem,
         SKPoint cursorLogical,
         SKBitmap capturedBitmap,
-        float zoomFactor)
+        float zoomFactor,
+        CanvasBackdropMode backdropMode)
     {
         const float lensRadius = 118f;
         var lensRect = new SKRect(cursorLogical.X - lensRadius, cursorLogical.Y - lensRadius, cursorLogical.X + lensRadius, cursorLogical.Y + lensRadius);
@@ -1965,16 +1969,29 @@ public sealed class CanvasRenderer
         clipPath.AddCircle(cursorLogical.X, cursorLogical.Y, lensRadius);
         canvas.ClipPath(clipPath, SKClipOperation.Intersect, true);
 
-        using var bgPaint = new SKPaint { Color = new SKColor(0x0B, 0x0C, 0x0F) };
-        canvas.DrawRect(lensRect, bgPaint);
+        if (backdropMode == CanvasBackdropMode.Whiteboard)
+        {
+            using var wbPaint = new SKPaint { Color = new SKColor(0xF8, 0xF9, 0xFA) };
+            canvas.DrawRect(lensRect, wbPaint);
+        }
+        else if (backdropMode == CanvasBackdropMode.Blackboard)
+        {
+            using var bbPaint = new SKPaint { Color = new SKColor(0x14, 0x15, 0x18) };
+            canvas.DrawRect(lensRect, bbPaint);
+        }
+        else
+        {
+            using var bgPaint = new SKPaint { Color = new SKColor(0x0B, 0x0C, 0x0F) };
+            canvas.DrawRect(lensRect, bgPaint);
 
-        var sampling = zoomFactor >= 3.2f
-            ? new SKSamplingOptions(SKFilterMode.Nearest)
-            : new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None);
+            var sampling = zoomFactor >= 3.2f
+                ? new SKSamplingOptions(SKFilterMode.Nearest)
+                : new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None);
 
-        using var pix = capturedBitmap.PeekPixels();
-        using var img = pix is not null ? SKImage.FromPixels(pix) : SKImage.FromBitmap(capturedBitmap);
-        canvas.DrawImage(img, lensRect, sampling);
+            using var pix = capturedBitmap.PeekPixels();
+            using var img = pix is not null ? SKImage.FromPixels(pix) : SKImage.FromBitmap(capturedBitmap);
+            canvas.DrawImage(img, lensRect, sampling);
+        }
 
         canvas.Save();
         canvas.Translate(cursorLogical.X, cursorLogical.Y);
@@ -2159,12 +2176,16 @@ public sealed class CanvasRenderer
                 case "arrow":
                 {
                     canvas.DrawLine(x1, y1, x2, y2, strokePaint);
-                    float angle = MathF.Atan2(y2 - y1, x2 - x1);
-                    float headLen = MathF.Max(12f, s.Width * 3.5f);
-                    float a1 = angle - MathF.PI / 6f;
-                    float a2 = angle + MathF.PI / 6f;
-                    canvas.DrawLine(x2, y2, x2 - headLen * MathF.Cos(a1), y2 - headLen * MathF.Sin(a1), strokePaint);
-                    canvas.DrawLine(x2, y2, x2 - headLen * MathF.Cos(a2), y2 - headLen * MathF.Sin(a2), strokePaint);
+                    float dx = x2 - x1, dy = y2 - y1;
+                    if (dx * dx + dy * dy >= 4f)
+                    {
+                        float angle = MathF.Atan2(y2 - y1, x2 - x1);
+                        float headLen = MathF.Max(12f, s.Width * 3.5f);
+                        float a1 = angle - MathF.PI / 6f;
+                        float a2 = angle + MathF.PI / 6f;
+                        canvas.DrawLine(x2, y2, x2 - headLen * MathF.Cos(a1), y2 - headLen * MathF.Sin(a1), strokePaint);
+                        canvas.DrawLine(x2, y2, x2 - headLen * MathF.Cos(a2), y2 - headLen * MathF.Sin(a2), strokePaint);
+                    }
                     break;
                 }
                 default:
@@ -2191,9 +2212,12 @@ public sealed class CanvasRenderer
             using var badgeBg = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Fill };
             using var badgeInk = new SKPaint { IsAntialias = true, Color = new SKColor(0x07, 0x13, 0x1D) };
 
+            long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             for (int ci = 0; ci < cursors.Count; ci++)
             {
                 var c = cursors[ci];
+                if (c.UpdatedAt > 0 && nowMs - c.UpdatedAt > 12_000)
+                    continue;
                 float cx = bx + c.X * bw;
                 float cy = by + c.Y * bh;
 

@@ -348,10 +348,10 @@ public static class ToolTypeExtensions
         tool >= ToolType.Rectangle && tool <= ToolType.InfoPinMarker;
 
     public static bool IsShapeTool(this ToolType tool) =>
-        tool.IsLineBasedShape() || tool.IsGeometricShape();
+        tool.IsLineBasedShape() || tool.IsGeometricShape() || tool == ToolType.CustomStamp;
 
     public static bool IsMarkTool(this ToolType tool) => tool is
-        ToolType.Stamp or ToolType.CustomStamp or ToolType.Checkmark or ToolType.Cross or
+        ToolType.Stamp or ToolType.Checkmark or ToolType.Cross or
         ToolType.Question or ToolType.Exclamation or ToolType.StarPin or
         ToolType.BlurRedact;
 

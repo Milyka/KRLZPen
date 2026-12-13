@@ -62,17 +62,23 @@ public sealed class AuthorSignatureWindow : Window
         {
             if (e.Key == Key.Escape)
             {
-                Close();
+                SafeClose();
                 e.Handled = true;
             }
         };
-        Deactivated += (_, _) =>
-        {
-            if (IsVisible)
-                Close();
-        };
+        Deactivated += (_, _) => SafeClose();
 
         Content = BuildCard();
+    }
+
+    private bool _isClosing;
+
+    private void SafeClose()
+    {
+        if (_isClosing)
+            return;
+        _isClosing = true;
+        try { Close(); } catch { }
     }
 
     private void OnSourceInitialized(object? sender, EventArgs e)
@@ -125,7 +131,7 @@ public sealed class AuthorSignatureWindow : Window
             Content = IconFactory.MakeStrokePath("M4.5,4.5 L13.5,13.5 M13.5,4.5 L4.5,13.5", PopoverUi.TextMuted, 11, 1.6),
             Template = PopoverUi.BuildRoundedButtonTemplate(6)
         };
-        closeBtn.Click += (_, _) => Close();
+        closeBtn.Click += (_, _) => SafeClose();
         DockPanel.SetDock(closeBtn, Dock.Right);
         header.Children.Add(closeBtn);
 

@@ -29,13 +29,17 @@
             CornerRadius="8"
             Padding="12"
             ClipToBounds="True">
-        <ContentPresenter x:Name="PopoverHost" RenderTransformOrigin="0,0.25">
-            <ContentPresenter.RenderTransform>
-                <TransformGroup>
-                    <ScaleTransform x:Name="HostScale" ScaleX="1" ScaleY="1" />
-                    <TranslateTransform x:Name="HostTranslate" X="0" Y="0" />
-                </TransformGroup>
-            </ContentPresenter.RenderTransform>
-        </ContentPresenter>
+        <ScrollViewer x:Name="PopoverScroll"
+                      VerticalScrollBarVisibility="Auto"
+                      HorizontalScrollBarVisibility="Disabled">
+            <ContentPresenter x:Name="PopoverHost" RenderTransformOrigin="0,0.25">
+                <ContentPresenter.RenderTransform>
+                    <TransformGroup>
+                        <ScaleTransform x:Name="HostScale" ScaleX="1" ScaleY="1" />
+                        <TranslateTransform x:Name="HostTranslate" X="0" Y="0" />
+                    </TransformGroup>
+                </ContentPresenter.RenderTransform>
+            </ContentPresenter>
+        </ScrollViewer>
     </Border>
 </Window>

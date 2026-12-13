@@ -197,7 +197,13 @@ public partial class SideSlidersWindow : Window
             if (Top + Height > workArea.Bottom - 6)
                 Top = Math.Max(workArea.Top + 10, dock.Top - Height - 10);
         }
-        ClampToMonitorWorkArea();
+        double minLeft = workArea.Left + 4;
+        double maxLeft = Math.Max(minLeft, workArea.Right - myW - 4);
+        double minTop = workArea.Top + 4;
+        double maxTop = Math.Max(minTop, workArea.Bottom - Height - 4);
+
+        Left = Math.Clamp(Left, minLeft, maxLeft);
+        Top = Math.Clamp(Top, minTop, maxTop);
     }
 
     public void ClampToMonitorWorkArea()
@@ -249,8 +255,10 @@ public partial class SideSlidersWindow : Window
         _suppressSync = true;
         try
         {
-            SizeSlider.Value = SizePxToSlider(_state.StrokeWidth);
-            OpacitySlider.Value = Math.Clamp(_state.StrokeOpacity * 100.0, 10.0, 100.0);
+            if (!_isDraggingSize)
+                SizeSlider.Value = SizePxToSlider(_state.StrokeWidth);
+            if (!_isDraggingOpacity)
+                OpacitySlider.Value = Math.Clamp(_state.StrokeOpacity * 100.0, 10.0, 100.0);
         }
         finally
         {
@@ -319,8 +327,14 @@ public partial class SideSlidersWindow : Window
     {
         LiveBadgeText.Text = text;
         LiveBadgePopup.PlacementTarget = target;
+        var workArea = NativeMethods.GetMonitorWorkAreaDip(this);
+        bool nearRightEdge = Left > workArea.Left + workArea.Width * 0.7;
+        LiveBadgePopup.Placement = nearRightEdge ? System.Windows.Controls.Primitives.PlacementMode.Left : System.Windows.Controls.Primitives.PlacementMode.Right;
         LiveBadgePopup.VerticalOffset = 22;
         LiveBadgePopup.IsOpen = true;
+
+        if (_state.IsObsStealthEnabled && LiveBadgePopup.Child is System.Windows.Media.Visual v && PresentationSource.FromVisual(v) is HwndSource popupSrc && popupSrc.Handle != IntPtr.Zero)
+            NativeMethods.SetWindowDisplayAffinity(popupSrc.Handle, NativeMethods.WDA_EXCLUDEFROMCAPTURE);
     }
 
     private void OnDragMouseDown(object sender, MouseButtonEventArgs e)

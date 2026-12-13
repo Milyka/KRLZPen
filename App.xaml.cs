@@ -152,6 +152,7 @@ public partial class App : Application
             _state,
             onSettingsChanged: () =>
             {
+                _layerManager?.SetWindowPinMode(_state.IsWindowPinEnabled);
                 SaveCurrentSettings();
                 _toolbarWindow?.RefreshThemeBackdrop();
                 _toolbarWindow?.ApplyObsStealth();
@@ -162,11 +163,13 @@ public partial class App : Application
             {
                 _toolbarWindow?.RefreshVisualStates();
             },
-            initialTab: tab);
+            initialTab: tab,
+            onHotkeyCaptureChanged: capturing => _hotkeyManager?.SetSuspended(capturing));
 
         win.SourceInitialized += (_, _) => _windowTracker?.IgnoreHandle(win.Handle);
         win.Closed += (_, _) =>
         {
+            _hotkeyManager?.SetSuspended(false);
             if (ReferenceEquals(_settingsHubWindow, win))
                 _settingsHubWindow = null;
         };
@@ -199,7 +202,9 @@ public partial class App : Application
         _overlayWindow?.Hide();
 
         var guestWin = new GuestLobbyWindow(_state, _onlineAuth, _lobbySync, ExitGuestLobbyMode);
+        guestWin.SourceInitialized += (_, _) => _windowTracker?.IgnoreHandle(new System.Windows.Interop.WindowInteropHelper(guestWin).Handle);
         _guestLobbyWindow = guestWin;
+        OnStateVisualChanged(); // Immediately release global Escape capture while in Guest Lobby Mode!
         guestWin.Show();
         guestWin.Activate();
     }
@@ -232,6 +237,8 @@ public partial class App : Application
             _toolbarWindow.SyncSideSlidersVisibility();
             _toolbarWindow.RefreshVisualStates();
         }
+
+        OnStateVisualChanged(); // Restore Escape capture & tray status cleanly
 
         if (!string.IsNullOrEmpty(notice) && _overlayWindow is not null)
         {
@@ -414,7 +421,7 @@ public partial class App : Application
                 if (_authorSignatureWindow is { IsVisible: true })
                     _authorSignatureWindow.Close();
                 else if (_popoverWindow is not null && _popoverWindow.IsVisible)
-                    _popoverWindow.HidePopover();
+                    _toolbarWindow.ClosePopover();
                 else
                     _overlayWindow.HandleEscapeAction();
                 break;
@@ -495,12 +502,13 @@ public partial class App : Application
             _state.KeyBindings.BindingsChanged -= OnKeyBindingsChanged;
         }
 
-        // Best-effort graceful disconnect so hosted lobbies & guest cursors don't orphan in RTDB
+        // Best-effort graceful disconnect on thread-pool thread (prevents WPF UI-thread sync-over-async deadlock!)
         if (_lobbySync is { IsConnected: true })
         {
             try
             {
-                _lobbySync.DisconnectAsync(deleteIfHost: _lobbySync.IsHost).Wait(TimeSpan.FromMilliseconds(1500));
+                bool del = _lobbySync.IsHost;
+                Task.Run(() => _lobbySync.DisconnectAsync(deleteIfHost: del)).Wait(TimeSpan.FromMilliseconds(1500));
             }
             catch { }
         }

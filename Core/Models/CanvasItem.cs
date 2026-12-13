@@ -291,6 +291,7 @@ public sealed class FreehandStrokeItem : CanvasItem
         float scaleX = targetBounds.Width / origW;
         float scaleY = targetBounds.Height / origH;
         float radiusScale = Math.Clamp((Math.Abs(scaleX) + Math.Abs(scaleY)) * 0.5f, 0.2f, 5f);
+        StrokeWidth = Math.Clamp(StrokeWidth * radiusScale, 1f, 60f);
 
         for (int i = 0; i < Samples.Count; i++)
         {
@@ -389,7 +390,9 @@ public sealed class LineShapeItem : CanvasItem
 
     public override SKRect GetBounds()
     {
-        float pad = Math.Max(10f, StrokeWidth * 2.2f);
+        float pad = Kind is LineShapeKind.BraceBracketLine or LineShapeKind.DimensionLine
+            ? Math.Max(36f, StrokeWidth * 2.5f)
+            : Math.Max(10f, StrokeWidth * 2.2f);
         float minX = Math.Min(Start.X, End.X);
         float minY = Math.Min(Start.Y, End.Y);
         float maxX = Math.Max(Start.X, End.X);
@@ -522,11 +525,13 @@ public sealed class GeometricShapeItem : CanvasItem
     public override void ResizeToBounds(SKRect originalBounds, SKRect targetBounds)
     {
         float pad = StrokeWidth * 0.5f + 2f;
+        float padX = Math.Min(pad, Math.Max(0f, (targetBounds.Width - 6f) * 0.5f));
+        float padY = Math.Min(pad, Math.Max(0f, (targetBounds.Height - 6f) * 0.5f));
         Rect = new SKRect(
-            targetBounds.Left + pad,
-            targetBounds.Top + pad,
-            Math.Max(targetBounds.Left + pad + 6f, targetBounds.Right - pad),
-            Math.Max(targetBounds.Top + pad + 6f, targetBounds.Bottom - pad));
+            targetBounds.Left + padX,
+            targetBounds.Top + padY,
+            Math.Max(targetBounds.Left + padX + 6f, targetBounds.Right - padX),
+            Math.Max(targetBounds.Top + padY + 6f, targetBounds.Bottom - padY));
     }
 
     public override object CaptureSnapshot() =>
@@ -783,12 +788,13 @@ public sealed class VectorPathItem : CanvasItem
         {
             // Catmull-Rom -> C1/C2 cubic Bezier conversion for mathematically smooth curves & arcs
             path.MoveTo(Points[0]);
-            for (int i = 0; i < n - 1; i++)
+            int segCount = IsClosed ? n : n - 1;
+            for (int i = 0; i < segCount; i++)
             {
                 var p0 = i == 0 ? (IsClosed ? Points[n - 1] : Points[0]) : Points[i - 1];
                 var p1 = Points[i];
-                var p2 = Points[i + 1];
-                var p3 = i + 2 < n ? Points[i + 2] : (IsClosed ? Points[0] : Points[n - 1]);
+                var p2 = Points[(i + 1) % n];
+                var p3 = i + 2 < n ? Points[i + 2] : (IsClosed ? Points[(i + 2) % n] : Points[n - 1]);
 
                 var c1 = new SKPoint(p1.X + (p2.X - p0.X) / 6f, p1.Y + (p2.Y - p0.Y) / 6f);
                 var c2 = new SKPoint(p2.X - (p3.X - p1.X) / 6f, p2.Y - (p3.Y - p1.Y) / 6f);
@@ -996,6 +1002,10 @@ public sealed class BlurRedactItem : CanvasItem
     public override void RestoreSnapshot(object snapshot)
     {
         var snap = (RedactSnapshot)snapshot;
+        var prevMode = Mode;
+        var prevFreehandEffect = FreehandEffect;
+        float prevStrength = Strength;
+
         Color = snap.Color;
         FillColor = snap.FillColor;
         StrokeWidth = snap.StrokeWidth;
@@ -1016,12 +1026,16 @@ public sealed class BlurRedactItem : CanvasItem
         BrushPoints.Clear();
         BrushPoints.AddRange(snap.BrushPoints);
 
-        // Always regenerate processed bitmap on Undo/Redo if Mode, Strength, or FreehandEffect changed
+        // Only regenerate processed bitmap when effect parameters actually changed or bitmap is missing
         if (Mode == RedactMode.SolidBar)
         {
             RedactedBitmap = null;
         }
-        else if (_rawCaptureBitmap is not null)
+        else if (_rawCaptureBitmap is not null &&
+                 (_redactedBitmap is null ||
+                  prevMode != Mode ||
+                  prevFreehandEffect != FreehandEffect ||
+                  MathF.Abs(prevStrength - Strength) > 0.01f))
         {
             RedactedBitmap = ScreenCaptureService.CreateProcessedRedactBitmap(
                 _rawCaptureBitmap,
@@ -1102,10 +1116,12 @@ public sealed class TextCalloutItem : CanvasItem
             return font.MeasureText(line);
 
         float total = 0f;
-        for (int i = 0; i < line.Length; i++)
+        for (int i = 0; i < line.Length; )
         {
-            total += font.MeasureText(line.AsSpan(i, 1));
-            if (i < line.Length - 1)
+            int len = (char.IsHighSurrogate(line[i]) && i + 1 < line.Length && char.IsLowSurrogate(line[i + 1])) ? 2 : 1;
+            total += font.MeasureText(line.AsSpan(i, len));
+            i += len;
+            if (i < line.Length)
                 total += letterSpacing;
         }
         return total;
@@ -1198,9 +1214,21 @@ public sealed class TextCalloutItem : CanvasItem
 
     public override void ResizeToBounds(SKRect originalBounds, SKRect targetBounds)
     {
-        float scale = originalBounds.Height > 1f ? targetBounds.Height / originalBounds.Height : 1f;
-        FontSize = Math.Clamp(FontSize * scale, 8f, 160f);
-        Position = new SKPoint(targetBounds.Left, targetBounds.Top);
+        float sx = originalBounds.Width > 1f ? targetBounds.Width / originalBounds.Width : 1f;
+        float sy = originalBounds.Height > 1f ? targetBounds.Height / originalBounds.Height : 1f;
+        // Pick the axis that actually changed so side handles also scale text cleanly
+        float scale = MathF.Abs(sy - 1f) >= MathF.Abs(sx - 1f) ? sy : sx;
+        float clampedFont = Math.Clamp(FontSize * scale, 8f, 160f);
+        FontSize = clampedFont;
+
+        var newSz = MeasureTextBlock();
+        // Keep whichever edge stayed anchored during the drag (left vs right, top vs bottom)
+        bool rightAnchored = MathF.Abs(targetBounds.Right - originalBounds.Right) < MathF.Abs(targetBounds.Left - originalBounds.Left);
+        bool bottomAnchored = MathF.Abs(targetBounds.Bottom - originalBounds.Bottom) < MathF.Abs(targetBounds.Top - originalBounds.Top);
+
+        float newX = rightAnchored ? targetBounds.Right - newSz.Width : targetBounds.Left;
+        float newY = bottomAnchored ? targetBounds.Bottom - newSz.Height : targetBounds.Top;
+        Position = new SKPoint(newX, newY);
     }
 
     public override object CaptureSnapshot() =>

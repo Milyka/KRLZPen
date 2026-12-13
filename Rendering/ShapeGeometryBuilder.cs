@@ -444,18 +444,22 @@ public static class ShapeGeometryBuilder
                 }
             case GeometricShapeKind.UTurnArrow:
                 {
-                    float sw = w * 0.22f;
+                    float sw = Math.Min(w * 0.22f, h * 0.28f);
                     float arcH = h * 0.36f;
-                    path.MoveTo(l + sw, b);
-                    path.LineTo(l + sw, t + arcH);
-                    path.ArcTo(new SKRect(l + sw, t + sw, ri - sw * 1.4f, t + arcH * 1.85f), 180, 180, false);
-                    path.LineTo(ri - sw * 1.4f, b - h * 0.30f);
+                    float innerTop = Math.Min(t + sw, t + arcH * 1.4f);
+                    float innerBot = Math.Max(innerTop + 4f, t + arcH * 1.85f);
+                    float innerLeft = l + sw;
+                    float innerRight = Math.Max(innerLeft + 4f, ri - sw * 1.4f);
+                    path.MoveTo(innerLeft, b);
+                    path.LineTo(innerLeft, t + arcH);
+                    path.ArcTo(new SKRect(innerLeft, innerTop, innerRight, innerBot), 180, 180, false);
+                    path.LineTo(innerRight, b - h * 0.30f);
                     path.LineTo(ri - sw * 2.1f, b - h * 0.30f);
                     path.LineTo(ri - sw * 0.9f, b);
                     path.LineTo(ri, b - h * 0.30f);
                     path.LineTo(ri - sw * 0.45f, b - h * 0.30f);
                     path.LineTo(ri - sw * 0.45f, t + arcH);
-                    path.ArcTo(new SKRect(l, t, ri - sw * 0.45f, t + arcH * 2.1f), 0, -180, false);
+                    path.ArcTo(new SKRect(l, t, Math.Max(l + 4f, ri - sw * 0.45f), t + arcH * 2.1f), 0, -180, false);
                     path.LineTo(l, b);
                     path.Close();
                     break;
@@ -748,12 +752,13 @@ public static class ShapeGeometryBuilder
                 {
                     float cr = Math.Min(w, h) * 0.34f;
                     float cy = t + cr;
+                    path.FillType = SKPathFillType.EvenOdd;
                     path.MoveTo(r.MidX, b);
                     path.CubicTo(r.MidX - cr * 0.55f, cy + cr * 1.25f, r.MidX - cr, cy + cr * 0.55f, r.MidX - cr, cy);
                     path.ArcTo(new SKRect(r.MidX - cr, cy - cr, r.MidX + cr, cy + cr), 180, 180, false);
                     path.CubicTo(r.MidX + cr, cy + cr * 0.55f, r.MidX + cr * 0.55f, cy + cr * 1.25f, r.MidX, b);
                     path.Close();
-                    path.AddCircle(r.MidX, cy, cr * 0.36f);
+                    path.AddCircle(r.MidX, cy, cr * 0.36f, SKPathDirection.CounterClockwise);
                     break;
                 }
         }

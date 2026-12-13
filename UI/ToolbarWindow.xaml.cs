@@ -191,8 +191,9 @@ public partial class ToolbarWindow : Window
         {
             Dispatcher.BeginInvoke(() =>
             {
+                ApplyCompactDockSizing();
                 ClampToMonitorWorkArea();
-                _sideSliders.ClampToMonitorWorkArea();
+                _sideSliders.PositionBesideDock(this);
             });
         }
         return IntPtr.Zero;
@@ -217,7 +218,11 @@ public partial class ToolbarWindow : Window
         Top = Math.Clamp(Top, minTop, maxTop);
     }
 
-    public void ClosePopover(bool immediate = false) => _popover.HidePopover(immediate);
+    public void ClosePopover(bool immediate = false)
+    {
+        _popover.HidePopover(immediate);
+        RefreshVisualStates();
+    }
 
     public void ShowTextStylePopoverIfNeeded()
     {
@@ -289,7 +294,7 @@ public partial class ToolbarWindow : Window
         if (propName == nameof(AppState.IsSelectedItemText))
         {
             if (!_state.IsSelectedItemText && _popover.ActivePopoverKey == "text" && _state.ActiveTool != ToolType.Text)
-                _popover.HidePopover();
+                ClosePopover();
         }
     }
 
@@ -434,20 +439,32 @@ public partial class ToolbarWindow : Window
     {
         var workArea = NativeMethods.GetMonitorWorkAreaDip(this);
         bool compact = _state.IsCompactDockEnabled || workArea.Height < 740.0;
+        bool vert = _state.IsToolbarVertical;
         double btnH = compact ? 28.0 : 34.0;
         double btnW = compact ? 32.0 : 36.0;
-        var margin = compact ? new Thickness(0, 0.5, 0, 0.5) : new Thickness(0, 1.5, 0, 1.5);
+        var margin = vert
+            ? (compact ? new Thickness(0, 0.5, 0, 0.5) : new Thickness(0, 1.5, 0, 1.5))
+            : (compact ? new Thickness(0.5, 0, 0.5, 0) : new Thickness(1.5, 0, 1.5, 0));
 
-        Button[] buttons =
+        Button[] mainButtons =
         [
             BtnMode, BtnSelect, BtnPencil, BtnPaintBrush, BtnEraser,
             BtnForms, BtnMarks, BtnText, BtnPresentation, BtnColor,
-            BtnUndo, BtnRedo, BtnClear, BtnOnline, BtnSettings
+            BtnOnline, BtnSettings
         ];
-        foreach (var b in buttons)
+        foreach (var b in mainButtons)
         {
             b.Width = btnW;
             b.Height = btnH;
+            b.Margin = margin;
+        }
+
+        double miniSize = compact ? 26.0 : 28.0;
+        Button[] miniButtons = [BtnUndo, BtnRedo, BtnClear];
+        foreach (var b in miniButtons)
+        {
+            b.Width = miniSize;
+            b.Height = miniSize;
             b.Margin = margin;
         }
         ClampToMonitorWorkArea();
@@ -955,11 +972,12 @@ public partial class ToolbarWindow : Window
     {
         _state.IsToolbarVertical = !_state.IsToolbarVertical;
         ApplyOrientation(_state.IsToolbarVertical);
+        ApplyCompactDockSizing();
         RefreshVisualStates();
         Dispatcher.BeginInvoke(() =>
         {
             ClampToMonitorWorkArea();
-            _sideSliders.ClampToMonitorWorkArea();
+            _sideSliders.PositionBesideDock(this);
         });
     }
 
@@ -1022,8 +1040,18 @@ public partial class ToolbarWindow : Window
         _isDragging = true;
         _windowStartLeftPhys = rect.Left;
         _windowStartTopPhys = rect.Top;
+        DragGrip.LostMouseCapture -= OnDragGripLostMouseCapture;
+        DragGrip.LostMouseCapture += OnDragGripLostMouseCapture;
         DragGrip.CaptureMouse();
         e.Handled = true;
+    }
+
+    private void OnDragGripLostMouseCapture(object sender, MouseEventArgs e)
+    {
+        if (!_isDragging)
+            return;
+        _isDragging = false;
+        _onSaveSettings?.Invoke();
     }
 
     private void OnDragGripMouseMove(object sender, MouseEventArgs e)

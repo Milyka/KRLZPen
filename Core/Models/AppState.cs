@@ -109,7 +109,7 @@ public sealed class AppState : INotifyPropertyChanged
     private SKColor _primaryColor = ColorPaletteData.DefaultColor.Color;
     private SKColor _secondaryColor = new(0x00, 0xD8, 0xFF);
     private ColorSlot _activeColorSlot = ColorSlot.Primary;
-    private bool _isNoFill;
+    private bool _isNoFill = true;
     private ShapeFillStyle _lastNonEmptyShapeFillStyle = ShapeFillStyle.SolidFill;
     private float _lastNonZeroTextBgOpacity = 0.88f;
 
@@ -757,6 +757,11 @@ public sealed class AppState : INotifyPropertyChanged
             {
                 _isNoFill = value == ShapeFillStyle.NoFill;
                 OnPropertyChanged(nameof(IsNoFill));
+                if (!_isNoFill && _textBackgroundOpacity <= 0.01f)
+                {
+                    _textBackgroundOpacity = _lastNonZeroTextBgOpacity > 0.05f ? _lastNonZeroTextBgOpacity : 0.88f;
+                    OnPropertyChanged(nameof(TextBackgroundOpacity));
+                }
                 StateVisualChanged?.Invoke();
             }
         }

@@ -225,6 +225,7 @@ public sealed class GuestLobbyWindow : Window
         {
             Width = Math.Clamp(_strokeWidth, 4, 28),
             Height = Math.Clamp(_strokeWidth, 4, 28),
+            Opacity = _strokeOpacity,
             Fill = PopoverUi.MakeFrozenBrush(Color.FromRgb(_activeColor.Red, _activeColor.Green, _activeColor.Blue))
         };
         previewHolder.Child = _sizeDotPreview;
@@ -262,7 +263,6 @@ public sealed class GuestLobbyWindow : Window
         sizeSlider.ValueChanged += (_, e) =>
         {
             _strokeWidth = (float)Math.Round(e.NewValue);
-            _state.StrokeWidth = _strokeWidth;
             _sizeReadout.Text = $"{_strokeWidth:0} px";
             double d = Math.Clamp(_strokeWidth, 4, 28);
             _sizeDotPreview.Width = d;
@@ -326,7 +326,6 @@ public sealed class GuestLobbyWindow : Window
         opSlider.ValueChanged += (_, e) =>
         {
             _strokeOpacity = (float)(e.NewValue / 100.0);
-            _state.StrokeOpacity = _strokeOpacity;
             _opacityReadout.Text = $"{(int)Math.Round(e.NewValue)}%";
             _sizeDotPreview.Opacity = _strokeOpacity;
         };
@@ -569,7 +568,6 @@ public sealed class GuestLobbyWindow : Window
     private void SelectColor(SKColor col)
     {
         _activeColor = col;
-        _state.PrimaryColor = col;
         _sizeDotPreview.Fill = PopoverUi.MakeFrozenBrush(Color.FromRgb(col.Red, col.Green, col.Blue));
         foreach (var (c, btn) in _colorButtons)
         {
@@ -579,12 +577,19 @@ public sealed class GuestLobbyWindow : Window
         }
     }
 
+    private bool _isFallbackMode;
+
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
+        DpiChanged += (_, _) => SyncCanvasOverlayBounds();
+        Closing += OnWindowClosing;
+        PreviewKeyDown += OnGuestPreviewKeyDown;
+
         // Create transparent owned SkiaSharp overlay perfectly tracking the live video rect (zero WebView2 airspace conflict!)
         _canvasOverlay = new GuestCanvasOverlayWindow(this);
         _canvasOverlay.Show();
         SyncCanvasOverlayBounds();
+        RefreshLobbyStatusUi();
 
         // Start WebRTC RTDB signaling listener immediately
         _lobby.StartGuestSignalListener();
@@ -593,9 +598,29 @@ public sealed class GuestLobbyWindow : Window
         await InitWebViewReceiverAsync();
     }
 
+    private void OnGuestPreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        bool ctrl = Keyboard.IsKeyDown(Key.LeftCtrl) || Keyboard.IsKeyDown(Key.RightCtrl);
+        if (ctrl && e.Key == Key.Z)
+        {
+            _ = _lobby.UndoLastMyStrokeAsync();
+            e.Handled = true;
+        }
+    }
+
+    private void OnWindowClosing(object? sender, System.ComponentModel.CancelEventArgs e)
+    {
+        if (!_isLeaving && _lobby.IsConnected)
+        {
+            // Run graceful async disconnect BEFORE restoring desktop overlay/toolbar so state is never stale!
+            e.Cancel = true;
+            _ = LeaveLobbyAndCloseAsync(null);
+        }
+    }
+
     private async Task InitWebViewReceiverAsync()
     {
-        if (_webView is null) return;
+        if (_webView is null || _isLeaving) return;
         try
         {
             string assetsDir = System.IO.Path.Combine(
@@ -609,10 +634,12 @@ public sealed class GuestLobbyWindow : Window
             Directory.CreateDirectory(assetsDir);
             Directory.CreateDirectory(userDataDir);
 
-            File.WriteAllText(System.IO.Path.Combine(assetsDir, "receiver.html"), BuildReceiverHtml());
+            File.WriteAllText(System.IO.Path.Combine(assetsDir, "receiver.html"), BuildReceiverHtml(L.IsRussian));
 
             var env = await CoreWebView2Environment.CreateAsync(userDataFolder: userDataDir);
+            if (_isLeaving || _webView is null) return;
             await _webView.EnsureCoreWebView2Async(env);
+            if (_isLeaving || _webView is null) return;
 
             var core = _webView.CoreWebView2;
             core.Settings.AreDefaultContextMenusEnabled = false;
@@ -626,8 +653,9 @@ public sealed class GuestLobbyWindow : Window
                 CoreWebView2HostResourceAccessKind.Allow);
 
             core.WebMessageReceived += OnWebViewMessageReceived;
-            core.NavigationCompleted += (_, _) =>
+            core.NavigationCompleted += (_, navArgs) =>
             {
+                if (!navArgs.IsSuccess) return;
                 _webViewReady = true;
                 FlushPendingSignalsToWebView();
             };
@@ -636,6 +664,7 @@ public sealed class GuestLobbyWindow : Window
         }
         catch (Exception ex)
         {
+            if (_isLeaving) return;
             CrashLogger.LogException("GuestLobbyWindow.InitWebViewReceiverAsync", ex);
             ShowWebViewFallbackUi();
         }
@@ -643,6 +672,8 @@ public sealed class GuestLobbyWindow : Window
 
     private void ShowWebViewFallbackUi()
     {
+        _isFallbackMode = true;
+        _canvasOverlay?.Hide();
         bool ru = L.IsRussian;
         var fallback = new StackPanel
         {
@@ -771,7 +802,7 @@ public sealed class GuestLobbyWindow : Window
                 int vh = root.TryGetProperty("height", out var h) ? h.GetInt32() : 0;
                 _hasVideo = active;
                 if (vw > 0 && vh > 0)
-                    _videoAspect = Math.Clamp((double)vw / vh, 0.5, 4.0);
+                    _videoAspect = Math.Clamp((double)vw / vh, 0.25, 6.0);
                 RefreshLobbyStatusUi();
                 SyncCanvasOverlayBounds();
             }
@@ -815,21 +846,24 @@ public sealed class GuestLobbyWindow : Window
             : PopoverUi.MakeFrozenBrush(Color.FromRgb(0xB6, 0xC2, 0xD6));
 
         bool canDraw = _lobby.CanCurrentUserDraw;
-        _lockBanner.Visibility = canDraw ? Visibility.Collapsed : Visibility.Visible;
+        string lockText = string.Empty;
         if (!canDraw)
         {
             bool lockedAll = _lobby.Meta?.GlobalDrawLocked == true;
-            _lockBannerText.Text = lockedAll
+            lockText = lockedAll
                 ? (ru ? "Хост временно заблокировал рисование всем" : "Host locked drawing for everyone")
                 : (ru ? "Хост временно отключил твоё рисование" : "Host muted your drawing");
         }
+        _lockBanner.Visibility = (_isFallbackMode && !canDraw) ? Visibility.Visible : Visibility.Collapsed;
+        _lockBannerText.Text = lockText;
+        _canvasOverlay?.UpdateLockBanner(!canDraw, lockText);
     }
 
     internal void SyncCanvasOverlayBounds()
     {
-        if (_canvasOverlay is null || !_canvasOverlay.IsLoaded || !IsLoaded || WindowState == WindowState.Minimized)
+        if (_canvasOverlay is null || _isFallbackMode || !_canvasOverlay.IsLoaded || !IsLoaded || WindowState == WindowState.Minimized)
         {
-            if (_canvasOverlay is not null && WindowState == WindowState.Minimized)
+            if (_canvasOverlay is not null && (WindowState == WindowState.Minimized || _isFallbackMode))
                 _canvasOverlay.Hide();
             return;
         }
@@ -842,30 +876,34 @@ public sealed class GuestLobbyWindow : Window
 
         try
         {
-            var source = PresentationSource.FromVisual(this);
-            var fromDevice = source?.CompositionTarget?.TransformFromDevice ?? Matrix.Identity;
-            Point topLeftPhys = _stageContainer.PointToScreen(new Point(0, 0));
-            Point topLeftDip = fromDevice.Transform(topLeftPhys);
+            var hostSource = PresentationSource.FromVisual(this);
+            var overlaySource = PresentationSource.FromVisual(_canvasOverlay) ?? hostSource;
+            var hostToDevice = hostSource?.CompositionTarget?.TransformToDevice ?? Matrix.Identity;
+            var overlayFromDevice = overlaySource?.CompositionTarget?.TransformFromDevice ?? Matrix.Identity;
 
-            double availW = _stageContainer.ActualWidth;
-            double availH = _stageContainer.ActualHeight;
+            Point topLeftPhys = _stageContainer.PointToScreen(new Point(1, 1));
+            double availWPhys = Math.Max(10, (_stageContainer.ActualWidth - 2) * hostToDevice.M11);
+            double availHPhys = Math.Max(10, (_stageContainer.ActualHeight - 2) * hostToDevice.M22);
 
-            // Fit exact video aspect ratio (letterbox/pillarbox) so normalized 0..1 strokes match host screen 1:1!
-            double targetW = availW;
-            double targetH = targetW / _videoAspect;
-            if (targetH > availH)
+            // Fit exact video aspect ratio (letterbox/pillarbox) in physical pixels so mixed-DPI monitors align 1:1!
+            double targetWPhys = availWPhys;
+            double targetHPhys = targetWPhys / _videoAspect;
+            if (targetHPhys > availHPhys)
             {
-                targetH = availH;
-                targetW = targetH * _videoAspect;
+                targetHPhys = availHPhys;
+                targetWPhys = targetHPhys * _videoAspect;
             }
 
-            double ox = topLeftDip.X + (availW - targetW) * 0.5;
-            double oy = topLeftDip.Y + (availH - targetH) * 0.5;
+            double oxPhys = topLeftPhys.X + (availWPhys - targetWPhys) * 0.5;
+            double oyPhys = topLeftPhys.Y + (availHPhys - targetHPhys) * 0.5;
 
-            _canvasOverlay.Left = ox;
-            _canvasOverlay.Top = oy;
-            _canvasOverlay.Width = Math.Max(10, targetW);
-            _canvasOverlay.Height = Math.Max(10, targetH);
+            Point topLeftDip = overlayFromDevice.Transform(new Point(oxPhys, oyPhys));
+            Point botRightDip = overlayFromDevice.Transform(new Point(oxPhys + targetWPhys, oyPhys + targetHPhys));
+
+            _canvasOverlay.Left = topLeftDip.X;
+            _canvasOverlay.Top = topLeftDip.Y;
+            _canvasOverlay.Width = Math.Max(10, botRightDip.X - topLeftDip.X);
+            _canvasOverlay.Height = Math.Max(10, botRightDip.Y - topLeftDip.Y);
             _canvasOverlay.InvalidateCanvas();
         }
         catch { }
@@ -912,7 +950,10 @@ public sealed class GuestLobbyWindow : Window
         }
     }
 
-    private static string BuildReceiverHtml() => """
+    private static string BuildReceiverHtml(bool isRussian)
+    {
+        string waitText = isRussian ? "Ожидание трансляции экрана хоста…" : "Waiting for host to share their screen…";
+        return """
 <!DOCTYPE html>
 <html>
 <head>
@@ -935,8 +976,9 @@ public sealed class GuestLobbyWindow : Window
 </head>
 <body>
   <video id="v" autoplay playsinline muted></video>
-  <div id="placeholder">Waiting for host to share their screen…</div>
+  <div id="placeholder">__WAIT_TEXT__</div>
   <script>
+""".Replace("__WAIT_TEXT__", waitText) + """
     const video = document.getElementById('v');
     const ph = document.getElementById('placeholder');
     const RTC_CFG = {
@@ -949,6 +991,7 @@ public sealed class GuestLobbyWindow : Window
     let pc = null;
     let remoteDescSet = false;
     let pendingIce = [];
+    let disconnectTimer = null;
 
     function notifyVideo(active) {
       video.style.display = active ? 'block' : 'none';
@@ -992,9 +1035,11 @@ public sealed class GuestLobbyWindow : Window
       if (msg.kind === 'offer') {
         cleanup();
         pc = new RTCPeerConnection(RTC_CFG);
+        const myPc = pc;
         const remoteStream = new MediaStream();
 
-        pc.ontrack = (e) => {
+        myPc.ontrack = (e) => {
+          if (pc !== myPc) return;
           if (e.streams && e.streams[0]) {
             e.streams[0].getTracks().forEach(t => remoteStream.addTrack(t));
           } else if (e.track) {
@@ -1005,15 +1050,29 @@ public sealed class GuestLobbyWindow : Window
           notifyVideo(true);
         };
 
-        pc.onconnectionstatechange = () => {
-          if (!pc) return;
-          if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        myPc.onconnectionstatechange = () => {
+          if (pc !== myPc) return;
+          if (myPc.connectionState === 'connected') {
+            if (disconnectTimer) { clearTimeout(disconnectTimer); disconnectTimer = null; }
+            if (video.srcObject) notifyVideo(true);
+          } else if (myPc.connectionState === 'disconnected') {
+            if (!disconnectTimer) {
+              disconnectTimer = setTimeout(() => {
+                disconnectTimer = null;
+                if (pc === myPc && myPc.connectionState !== 'connected') {
+                  notifyVideo(false);
+                }
+              }, 4000);
+            }
+          } else if (myPc.connectionState === 'failed' || myPc.connectionState === 'closed') {
+            if (disconnectTimer) { clearTimeout(disconnectTimer); disconnectTimer = null; }
             notifyVideo(false);
           }
         };
 
-        pc.onicecandidate = (e) => {
-          if (e.candidate) {
+        myPc.onicecandidate = (e) => {
+          if (pc !== myPc) return;
+          if (e.candidate && e.candidate.candidate) {
             window.chrome?.webview?.postMessage({
               kind: 'guestIce',
               candidateJson: JSON.stringify(sanitizeCand(e.candidate.toJSON()))
@@ -1051,6 +1110,7 @@ public sealed class GuestLobbyWindow : Window
 </body>
 </html>
 """;
+    }
 
     /// <summary>
     /// Transparent owned SkiaSharp drawing surface perfectly aligned over the WebView2 video stage,
@@ -1060,6 +1120,8 @@ public sealed class GuestLobbyWindow : Window
     {
         private readonly GuestLobbyWindow _host;
         private readonly SKElement _skia;
+        private readonly Border _overlayLockBanner;
+        private readonly TextBlock _overlayLockText;
         private readonly CanvasRenderer _renderer = new();
         private readonly Stopwatch _clock = Stopwatch.StartNew();
 
@@ -1079,16 +1141,59 @@ public sealed class GuestLobbyWindow : Window
             ShowInTaskbar = false;
             ResizeMode = ResizeMode.NoResize;
             ShowActivated = false;
+            Width = 10;
+            Height = 10;
             Cursor = Cursors.Cross;
 
             _skia = new SKElement { IsHitTestVisible = false };
             _skia.PaintSurface += OnPaintSurface;
-            Content = _skia;
+
+            _overlayLockText = new TextBlock
+            {
+                FontFamily = PopoverUi.FluentFont,
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = Brushes.White
+            };
+            _overlayLockBanner = new Border
+            {
+                Visibility = Visibility.Collapsed,
+                IsHitTestVisible = false,
+                VerticalAlignment = VerticalAlignment.Top,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 14, 0, 0),
+                Padding = new Thickness(14, 6, 14, 6),
+                CornerRadius = new CornerRadius(14),
+                Background = PopoverUi.MakeFrozenBrush(Color.FromArgb(230, 0x99, 0x1B, 0x2F)),
+                BorderBrush = PopoverUi.Danger,
+                BorderThickness = new Thickness(1),
+                Child = _overlayLockText
+            };
+
+            var rootGrid = new Grid();
+            rootGrid.Children.Add(_skia);
+            rootGrid.Children.Add(_overlayLockBanner);
+            Content = rootGrid;
+
+            SourceInitialized += (_, _) =>
+            {
+                var hwnd = new WindowInteropHelper(this).Handle;
+                if (hwnd != IntPtr.Zero)
+                    NativeMethods.ApplyToolWindowStyle(hwnd, noActivate: true, clickThrough: false);
+            };
+            Loaded += (_, _) => _host.SyncCanvasOverlayBounds();
 
             MouseLeftButtonDown += OnCanvasMouseDown;
             MouseMove += OnCanvasMouseMove;
             MouseLeftButtonUp += OnCanvasMouseUp;
             LostMouseCapture += (_, _) => FinishStroke();
+            PreviewKeyDown += (s, e) => _host.OnGuestPreviewKeyDown(s, e);
+        }
+
+        public void UpdateLockBanner(bool visible, string text)
+        {
+            _overlayLockBanner.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+            _overlayLockText.Text = text;
         }
 
         public void InvalidateCanvas() => _skia.InvalidateVisual();
@@ -1155,13 +1260,16 @@ public sealed class GuestLobbyWindow : Window
                 float effectiveW = _host._activeTool == "highlighter"
                     ? Math.Clamp(_host._strokeWidth * 2.5f, 12f, 64f)
                     : _host._strokeWidth;
+                float effectiveOpacity = _host._activeTool == "highlighter"
+                    ? MathF.Min(_host._strokeOpacity, 0.42f)
+                    : _host._strokeOpacity;
                 _ = _host._lobby.PublishLiveStrokeAsync(
                     _draftStrokeId,
                     _host._activeTool,
                     _host._activeColor,
                     effectiveW,
                     [.. _draftNormPoints],
-                    _host._strokeOpacity,
+                    effectiveOpacity,
                     bypassSyncFlag: true);
             }
 
@@ -1192,13 +1300,16 @@ public sealed class GuestLobbyWindow : Window
                 float effectiveW = _host._activeTool == "highlighter"
                     ? Math.Clamp(_host._strokeWidth * 2.5f, 12f, 64f)
                     : _host._strokeWidth;
+                float effectiveOpacity = _host._activeTool == "highlighter"
+                    ? MathF.Min(_host._strokeOpacity, 0.42f)
+                    : _host._strokeOpacity;
                 _ = _host._lobby.PublishLiveStrokeAsync(
                     id,
                     _host._activeTool,
                     _host._activeColor,
                     effectiveW,
                     pts,
-                    _host._strokeOpacity,
+                    effectiveOpacity,
                     bypassSyncFlag: true);
             }
 

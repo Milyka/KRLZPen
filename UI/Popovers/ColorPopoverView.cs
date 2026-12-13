@@ -118,7 +118,8 @@ public sealed class ColorPopoverView : StackPanel
             for (int c = 0; c < ColorPaletteData.Columns; c++)
             {
                 var entry = ColorPaletteData.ThemeGrid[r, c];
-                bool selected = !_state.IsNoFill && SameRgb(entry.Color, _state.ActiveColor);
+                bool isSecondaryNoFill = _state.ActiveColorSlot == ColorSlot.Secondary && _state.IsNoFill;
+                bool selected = !isSecondaryNoFill && SameRgb(entry.Color, _state.ActiveColor);
                 var btn = PopoverUi.CreateCircularSwatchButton(
                     entry.Color,
                     $"{entry.Name} ({entry.Hex})",
@@ -138,7 +139,8 @@ public sealed class ColorPopoverView : StackPanel
         var recentRow = new WrapPanel { Orientation = Orientation.Horizontal };
         foreach (var col in _state.RecentColors)
         {
-            bool selected = !_state.IsNoFill && SameRgb(col, _state.ActiveColor);
+            bool isSecondaryNoFill = _state.ActiveColorSlot == ColorSlot.Secondary && _state.IsNoFill;
+            bool selected = !isSecondaryNoFill && SameRgb(col, _state.ActiveColor);
             var captured = col;
             recentRow.Children.Add(PopoverUi.CreateCircularSwatchButton(
                 captured,
@@ -221,7 +223,7 @@ public sealed class ColorPopoverView : StackPanel
         {
             Width = 22,
             Height = 22,
-            Stroke = Brushes.White,
+            Stroke = PopoverUi.BorderSubtle,
             StrokeThickness = 1.2,
             Margin = new Thickness(0, 0, 8, 0),
             Fill = new SolidColorBrush(Color.FromRgb(_state.ActiveColor.Red, _state.ActiveColor.Green, _state.ActiveColor.Blue))
@@ -289,7 +291,7 @@ public sealed class ColorPopoverView : StackPanel
             Width = 13,
             Height = 13,
             Fill = new SolidColorBrush(Color.FromRgb(color.Red, color.Green, color.Blue)),
-            Stroke = Brushes.White,
+            Stroke = PopoverUi.BorderSubtle,
             StrokeThickness = 1,
             Margin = new Thickness(0, 0, 6, 0)
         });
@@ -389,6 +391,14 @@ public sealed class ColorPopoverView : StackPanel
                 e.Handled = true;
             }
         };
+        border.LostMouseCapture += (_, _) =>
+        {
+            if (_isDraggingSv)
+            {
+                _isDraggingSv = false;
+                CommitHsvSelection();
+            }
+        };
 
         return (border, thumb);
     }
@@ -459,6 +469,14 @@ public sealed class ColorPopoverView : StackPanel
                 border.ReleaseMouseCapture();
                 CommitHsvSelection();
                 e.Handled = true;
+            }
+        };
+        border.LostMouseCapture += (_, _) =>
+        {
+            if (_isDraggingHue)
+            {
+                _isDraggingHue = false;
+                CommitHsvSelection();
             }
         };
 

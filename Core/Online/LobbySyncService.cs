@@ -261,19 +261,19 @@ public sealed class LobbySyncService : IDisposable
 
         if (!string.IsNullOrEmpty(code) && session is not null)
         {
-            string? token = await _auth.GetValidIdTokenAsync();
+            string? token = await _auth.GetValidIdTokenAsync().ConfigureAwait(false);
             if (!string.IsNullOrEmpty(token))
             {
                 if (wasHost && deleteIfHost)
                 {
-                    await RtdbDeleteAsync($"lobbies/{code}", token);
+                    await RtdbDeleteAsync($"lobbies/{code}", token).ConfigureAwait(false);
                 }
                 else
                 {
                     await Task.WhenAll(
                         RtdbDeleteAsync($"lobbies/{code}/state/members/{session.Uid}", token),
                         RtdbDeleteAsync($"lobbies/{code}/state/cursors/{session.Uid}", token),
-                        RtdbDeleteAsync($"lobbies/{code}/signals/{session.Uid}", token));
+                        RtdbDeleteAsync($"lobbies/{code}/signals/{session.Uid}", token)).ConfigureAwait(false);
                 }
             }
         }
@@ -295,18 +295,20 @@ public sealed class LobbySyncService : IDisposable
 
     public async Task SetPrivacyAsync(bool isPrivate)
     {
-        if (!IsHost || string.IsNullOrEmpty(ActiveLobbyCode)) return;
-        string? token = await _auth.GetValidIdTokenAsync();
+        string? code = ActiveLobbyCode;
+        if (!IsHost || string.IsNullOrEmpty(code)) return;
+        string? token = await _auth.GetValidIdTokenAsync().ConfigureAwait(false);
         if (string.IsNullOrEmpty(token)) return;
-        await RtdbPatchAsync($"lobbies/{ActiveLobbyCode}/state/meta", new { isPrivate }, token);
+        await RtdbPatchAsync($"lobbies/{code}/state/meta", new { isPrivate }, token).ConfigureAwait(false);
     }
 
     public async Task SetGlobalDrawLockedAsync(bool locked)
     {
-        if (!IsHost || string.IsNullOrEmpty(ActiveLobbyCode)) return;
-        string? token = await _auth.GetValidIdTokenAsync();
+        string? code = ActiveLobbyCode;
+        if (!IsHost || string.IsNullOrEmpty(code)) return;
+        string? token = await _auth.GetValidIdTokenAsync().ConfigureAwait(false);
         if (string.IsNullOrEmpty(token)) return;
-        await RtdbPatchAsync($"lobbies/{ActiveLobbyCode}/state/meta", new { globalDrawLocked = locked }, token);
+        await RtdbPatchAsync($"lobbies/{code}/state/meta", new { globalDrawLocked = locked }, token).ConfigureAwait(false);
     }
 
     public async Task SetMemberMutedAsync(string targetUid, bool muted)
@@ -403,21 +405,42 @@ public sealed class LobbySyncService : IDisposable
 
     public async Task ClearStrokesByAuthorAsync(string authorUid)
     {
-        if (string.IsNullOrEmpty(ActiveLobbyCode)) return;
-        string? token = await _auth.GetValidIdTokenAsync();
+        string? code = ActiveLobbyCode;
+        if (string.IsNullOrEmpty(code)) return;
+        string? token = await _auth.GetValidIdTokenAsync().ConfigureAwait(false);
         if (string.IsNullOrEmpty(token)) return;
 
-        string code = ActiveLobbyCode;
         var ids = RemoteStrokes.Where(s => s.AuthorUid == authorUid).Select(s => s.Id).ToList();
-        await Task.WhenAll(ids.Select(id => RtdbDeleteAsync($"lobbies/{code}/state/strokes/{id}", token)));
+        await _strokeWriteLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            foreach (var id in ids)
+                _deletedStrokeIds.Add(id);
+        }
+        finally
+        {
+            _strokeWriteLock.Release();
+        }
+        await Task.WhenAll(ids.Select(id => RtdbDeleteAsync($"lobbies/{code}/state/strokes/{id}", token))).ConfigureAwait(false);
     }
 
     public async Task DeleteStrokeAsync(string strokeId)
     {
-        if (string.IsNullOrEmpty(ActiveLobbyCode) || string.IsNullOrEmpty(strokeId)) return;
-        string? token = await _auth.GetValidIdTokenAsync();
+        string? code = ActiveLobbyCode;
+        if (string.IsNullOrEmpty(code) || string.IsNullOrEmpty(strokeId)) return;
+        string? token = await _auth.GetValidIdTokenAsync().ConfigureAwait(false);
         if (string.IsNullOrEmpty(token)) return;
-        await RtdbDeleteAsync($"lobbies/{ActiveLobbyCode}/state/strokes/{strokeId}", token);
+
+        await _strokeWriteLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            _deletedStrokeIds.Add(strokeId);
+            await RtdbDeleteAsync($"lobbies/{code}/state/strokes/{strokeId}", token).ConfigureAwait(false);
+        }
+        finally
+        {
+            _strokeWriteLock.Release();
+        }
     }
 
     public async Task UndoLastMyStrokeAsync()
@@ -429,12 +452,17 @@ public sealed class LobbySyncService : IDisposable
             await DeleteStrokeAsync(last.Id);
     }
 
+    private static readonly Dictionary<string, string> ServerTimestamp = new() { [".sv"] = "timestamp" };
+    private readonly SemaphoreSlim _strokeWriteLock = new(1, 1);
+    private readonly HashSet<string> _deletedStrokeIds = [];
+
     public async Task ClearAllStrokesAsync()
     {
-        if (!IsHost || string.IsNullOrEmpty(ActiveLobbyCode)) return;
-        string? token = await _auth.GetValidIdTokenAsync();
+        string? code = ActiveLobbyCode;
+        if (!IsHost || string.IsNullOrEmpty(code)) return;
+        string? token = await _auth.GetValidIdTokenAsync().ConfigureAwait(false);
         if (string.IsNullOrEmpty(token)) return;
-        await RtdbDeleteAsync($"lobbies/{ActiveLobbyCode}/state/strokes", token);
+        await RtdbDeleteAsync($"lobbies/{code}/state/strokes", token).ConfigureAwait(false);
     }
 
     public static string GenerateStrokeId() =>
@@ -452,63 +480,81 @@ public sealed class LobbySyncService : IDisposable
         float opacity = 1f,
         bool bypassSyncFlag = false)
     {
-        if ((!SyncLocalStrokesToLobby && !bypassSyncFlag) || string.IsNullOrEmpty(ActiveLobbyCode) || _auth.CurrentSession is null)
+        string? code = ActiveLobbyCode;
+        var session = _auth.CurrentSession;
+        if ((!SyncLocalStrokesToLobby && !bypassSyncFlag) || string.IsNullOrEmpty(code) || session is null)
             return;
         if (normPoints.Count < 2 || !CanCurrentUserDraw)
             return;
 
-        string? token = await _auth.GetValidIdTokenAsync();
+        string? token = await _auth.GetValidIdTokenAsync().ConfigureAwait(false);
         if (string.IsNullOrEmpty(token))
             return;
 
-        // Thin to <= 850 points to stay safely under RTDB 1000-point rule
-        var pts = ThinPoints(normPoints, 850);
-        string hex = $"#{color.Red:X2}{color.Green:X2}{color.Blue:X2}";
-        float clampedW = Math.Clamp(width, 1f, 64f);
-        float clampedOpacity = Math.Clamp(opacity, 0.05f, 1f);
-
-        var payload = new
+        // Serialize stroke writes so out-of-order HTTP PUTs never overwrite a completed stroke or resurrect an undone stroke
+        await _strokeWriteLock.WaitAsync().ConfigureAwait(false);
+        try
         {
-            id = strokeId,
-            authorUid = _auth.CurrentSession.Uid,
-            authorName = _auth.CurrentSession.DisplayName,
-            tool,
-            color = hex,
-            width = clampedW,
-            opacity = clampedOpacity,
-            points = pts.Select(p => new
-            {
-                x = Math.Clamp(p.X, 0f, 1f),
-                y = Math.Clamp(p.Y, 0f, 1f)
-            }).ToArray(),
-            createdAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
-        };
+            if (_deletedStrokeIds.Contains(strokeId) || !string.Equals(ActiveLobbyCode, code, StringComparison.Ordinal))
+                return;
 
-        await RtdbPutAsync($"lobbies/{ActiveLobbyCode}/state/strokes/{strokeId}", payload, token);
+            // Thin to <= 850 points to stay safely under RTDB 1000-point rule
+            var pts = ThinPoints(normPoints, 850);
+            string hex = $"#{color.Red:X2}{color.Green:X2}{color.Blue:X2}";
+            float clampedW = Math.Clamp(width, 1f, 64f);
+            float clampedOpacity = Math.Clamp(opacity, 0.05f, 1f);
+            string authorName = Members.FirstOrDefault(m => m.Uid == session.Uid)?.DisplayName ?? session.DisplayName;
+
+            var payload = new
+            {
+                id = strokeId,
+                authorUid = session.Uid,
+                authorName,
+                tool,
+                color = hex,
+                width = clampedW,
+                opacity = clampedOpacity,
+                points = pts.Select(p => new
+                {
+                    x = Math.Clamp(p.X, 0f, 1f),
+                    y = Math.Clamp(p.Y, 0f, 1f)
+                }).ToArray(),
+                createdAt = ServerTimestamp
+            };
+
+            await RtdbPutAsync($"lobbies/{code}/state/strokes/{strokeId}", payload, token).ConfigureAwait(false);
+        }
+        finally
+        {
+            _strokeWriteLock.Release();
+        }
     }
 
     public async Task PublishCursorAsync(float normX, float normY)
     {
-        if (string.IsNullOrEmpty(ActiveLobbyCode) || _auth.CurrentSession is null)
+        string? code = ActiveLobbyCode;
+        var session = _auth.CurrentSession;
+        if (string.IsNullOrEmpty(code) || session is null)
             return;
 
-        string? token = await _auth.GetValidIdTokenAsync();
+        string? token = await _auth.GetValidIdTokenAsync().ConfigureAwait(false);
         if (string.IsNullOrEmpty(token))
             return;
 
-        var session = _auth.CurrentSession;
-        string colorHex = Members.FirstOrDefault(m => m.Uid == session.Uid)?.ColorHex ?? PickColorForUid(session.Uid);
+        var myMember = Members.FirstOrDefault(m => m.Uid == session.Uid);
+        string colorHex = myMember?.ColorHex ?? PickColorForUid(session.Uid);
+        string displayName = myMember?.DisplayName ?? session.DisplayName;
         var payload = new
         {
             uid = session.Uid,
             x = Math.Clamp(normX, 0f, 1f),
             y = Math.Clamp(normY, 0f, 1f),
-            name = session.DisplayName,
+            name = displayName,
             color = colorHex,
-            updatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+            updatedAt = ServerTimestamp
         };
 
-        await RtdbPutAsync($"lobbies/{ActiveLobbyCode}/state/cursors/{session.Uid}", payload, token);
+        await RtdbPutAsync($"lobbies/{code}/state/cursors/{session.Uid}", payload, token).ConfigureAwait(false);
     }
 
     // ──────────────────────────────────────────────────────────────────────────
@@ -585,20 +631,24 @@ public sealed class LobbySyncService : IDisposable
                 using var req = new HttpRequestMessage(HttpMethod.Get, url);
                 req.Headers.Accept.ParseAdd("text/event-stream");
 
-                using var resp = await _sseHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+                using var resp = await _sseHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
                 if (resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
                 {
-                    await _auth.GetValidIdTokenAsync(forceRefresh: true, ct);
-                    await Task.Delay(2000, ct);
+                    if (!string.Equals(ActiveLobbyCode, code, StringComparison.Ordinal))
+                        return;
+                    string? refreshed = await _auth.GetValidIdTokenAsync(forceRefresh: true, ct).ConfigureAwait(false);
+                    if (string.IsNullOrEmpty(refreshed))
+                        return;
+                    await Task.Delay(2000, ct).ConfigureAwait(false);
                     continue;
                 }
                 if (!resp.IsSuccessStatusCode)
                 {
-                    await Task.Delay(2000, ct);
+                    await Task.Delay(2000, ct).ConfigureAwait(false);
                     continue;
                 }
 
-                await using var stream = await resp.Content.ReadAsStreamAsync(ct);
+                await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
                 using var reader = new StreamReader(stream, Encoding.UTF8);
 
                 string? eventName = null;
@@ -606,7 +656,7 @@ public sealed class LobbySyncService : IDisposable
 
                 while (!ct.IsCancellationRequested)
                 {
-                    string? line = await ReadLineWithTimeoutAsync(reader, SseKeepAliveTimeout, ct);
+                    string? line = await ReadLineWithTimeoutAsync(reader, SseKeepAliveTimeout, ct).ConfigureAwait(false);
                     if (line is null)
                         break;
 
@@ -619,11 +669,13 @@ public sealed class LobbySyncService : IDisposable
 
                             if (eventName is "put" or "patch")
                             {
-                                ProcessSignalEvent(payloadStr, ref lastOfferSdp, seenHostIceKeys);
+                                ProcessSignalEvent(payloadStr, isPatch: eventName == "patch", ref lastOfferSdp, seenHostIceKeys);
                             }
                             else if (eventName is "auth_revoked" or "cancel")
                             {
-                                await _auth.GetValidIdTokenAsync(forceRefresh: true, ct);
+                                if (eventName == "cancel" && !string.Equals(ActiveLobbyCode, code, StringComparison.Ordinal))
+                                    return;
+                                await _auth.GetValidIdTokenAsync(forceRefresh: true, ct).ConfigureAwait(false);
                                 break;
                             }
                         }
@@ -652,12 +704,11 @@ public sealed class LobbySyncService : IDisposable
         }
     }
 
-    private void ProcessSignalEvent(string jsonData, ref string? lastOfferSdp, HashSet<string> seenHostIceKeys)
+    private void ProcessSignalEvent(string jsonData, bool isPatch, ref string? lastOfferSdp, HashSet<string> seenHostIceKeys)
     {
         try
         {
-            var evt = JsonNode.Parse(jsonData)?.AsObject();
-            if (evt is null) return;
+            if (JsonNode.Parse(jsonData) is not JsonObject evt) return;
 
             string path = evt["path"]?.GetValue<string>() ?? "/";
             JsonNode? data = evt["data"];
@@ -684,7 +735,7 @@ public sealed class LobbySyncService : IDisposable
                             SignalOfferReceived?.Invoke(type, sdp);
                         }
                     }
-                    else if (lastOfferSdp is not null)
+                    else if (!isPatch && lastOfferSdp is not null)
                     {
                         lastOfferSdp = null;
                         seenHostIceKeys.Clear();
@@ -780,13 +831,16 @@ public sealed class LobbySyncService : IDisposable
                 using var req = new HttpRequestMessage(HttpMethod.Get, url);
                 req.Headers.Accept.ParseAdd("text/event-stream");
 
-                using var resp = await _sseHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+                using var resp = await _sseHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
                 if (resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
                 {
-                    // Check if guest was kicked or lobby closed vs stale JWT
+                    string? freshToken = await _auth.GetValidIdTokenAsync(forceRefresh: true, ct).ConfigureAwait(false);
+                    string checkToken = freshToken ?? token;
+
+                    // Check if guest was kicked
                     if (!IsHost && _auth.CurrentSession is not null)
                     {
-                        var kicked = await RtdbGetAsync($"lobbies/{code}/kicked/{_auth.CurrentSession.Uid}", token);
+                        var kicked = await RtdbGetAsync($"lobbies/{code}/kicked/{_auth.CurrentSession.Uid}", checkToken).ConfigureAwait(false);
                         if (kicked is not null)
                         {
                             _ = DisconnectAsync(deleteIfHost: false);
@@ -795,18 +849,41 @@ public sealed class LobbySyncService : IDisposable
                         }
                     }
 
-                    await _auth.GetValidIdTokenAsync(forceRefresh: true, ct);
-                    await Task.Delay(2000, ct);
+                    // Check if the lobby was closed (meta deleted) — prevents infinite 2-second token refresh loop!
+                    var metaCheck = await RtdbGetWithStatusAsync($"lobbies/{code}/state/meta", checkToken).ConfigureAwait(false);
+                    if (metaCheck.StatusCode == HttpStatusCode.OK && metaCheck.Node is null)
+                    {
+                        _ = DisconnectAsync(deleteIfHost: false);
+                        LobbyEndedWithNotice?.Invoke("closed");
+                        return;
+                    }
+
+                    if (string.IsNullOrEmpty(freshToken))
+                    {
+                        _ = DisconnectAsync(deleteIfHost: false);
+                        LobbyEndedWithNotice?.Invoke("closed");
+                        return;
+                    }
+
+                    // If even after a fresh token refresh we are still denied on state/meta, the lobby is gone or access revoked
+                    if (metaCheck.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                    {
+                        _ = DisconnectAsync(deleteIfHost: false);
+                        LobbyEndedWithNotice?.Invoke("closed");
+                        return;
+                    }
+
+                    await Task.Delay(2000, ct).ConfigureAwait(false);
                     continue;
                 }
 
                 if (!resp.IsSuccessStatusCode)
                 {
-                    await Task.Delay(2000, ct);
+                    await Task.Delay(2000, ct).ConfigureAwait(false);
                     continue;
                 }
 
-                await using var stream = await resp.Content.ReadAsStreamAsync(ct);
+                await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
                 using var reader = new StreamReader(stream, Encoding.UTF8);
 
                 string? eventName = null;
@@ -814,7 +891,7 @@ public sealed class LobbySyncService : IDisposable
 
                 while (!ct.IsCancellationRequested)
                 {
-                    string? line = await ReadLineWithTimeoutAsync(reader, SseKeepAliveTimeout, ct);
+                    string? line = await ReadLineWithTimeoutAsync(reader, SseKeepAliveTimeout, ct).ConfigureAwait(false);
                     if (line is null)
                         break;
 
@@ -831,21 +908,32 @@ public sealed class LobbySyncService : IDisposable
                             }
                             else if (eventName == "auth_revoked")
                             {
-                                await _auth.GetValidIdTokenAsync(forceRefresh: true, ct);
+                                await _auth.GetValidIdTokenAsync(forceRefresh: true, ct).ConfigureAwait(false);
                                 break;
                             }
                             else if (eventName == "cancel")
                             {
-                                // Permission revoked mid-stream (usually kicked or lobby closed!)
+                                // Permission revoked mid-stream (usually kicked or host closed the lobby!)
+                                string? freshToken = await _auth.GetValidIdTokenAsync(forceRefresh: true, ct).ConfigureAwait(false);
+                                string checkToken = freshToken ?? token;
                                 if (!IsHost && _auth.CurrentSession is not null)
                                 {
-                                    var kicked = await RtdbGetAsync($"lobbies/{code}/kicked/{_auth.CurrentSession.Uid}", token);
+                                    var kicked = await RtdbGetAsync($"lobbies/{code}/kicked/{_auth.CurrentSession.Uid}", checkToken).ConfigureAwait(false);
                                     if (kicked is not null)
                                     {
                                         _ = DisconnectAsync(deleteIfHost: false);
                                         LobbyEndedWithNotice?.Invoke("kicked");
                                         return;
                                     }
+                                }
+
+                                var metaCheck = await RtdbGetWithStatusAsync($"lobbies/{code}/state/meta", checkToken).ConfigureAwait(false);
+                                if ((metaCheck.StatusCode == HttpStatusCode.OK && metaCheck.Node is null) ||
+                                    metaCheck.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                                {
+                                    _ = DisconnectAsync(deleteIfHost: false);
+                                    LobbyEndedWithNotice?.Invoke("closed");
+                                    return;
                                 }
                                 break;
                             }
@@ -900,8 +988,7 @@ public sealed class LobbySyncService : IDisposable
         {
             try
             {
-                var evt = JsonNode.Parse(jsonData)?.AsObject();
-                if (evt is null) return;
+                if (JsonNode.Parse(jsonData) is not JsonObject evt) return;
 
                 string path = evt["path"]?.GetValue<string>() ?? "/";
                 JsonNode? payload = evt["data"];
@@ -910,7 +997,7 @@ public sealed class LobbySyncService : IDisposable
                 {
                     if (eventName == "put")
                     {
-                        _stateJson = payload?.AsObject() is JsonObject obj
+                        _stateJson = payload is JsonObject obj
                             ? (JsonObject)obj.DeepClone()
                             : new JsonObject();
                     }
@@ -1051,7 +1138,7 @@ public sealed class LobbySyncService : IDisposable
         {
             foreach (var kv in mutObj)
             {
-                if (kv.Value?.GetValue<bool>() == true)
+                if (kv.Value is JsonValue jv && jv.TryGetValue<bool>(out bool isMuted) && isMuted)
                     muted[kv.Key] = true;
             }
         }
@@ -1131,20 +1218,26 @@ public sealed class LobbySyncService : IDisposable
 
     private async Task<JsonNode?> RtdbGetAsync(string path, string token)
     {
+        var (_, node) = await RtdbGetWithStatusAsync(path, token).ConfigureAwait(false);
+        return node;
+    }
+
+    private async Task<(HttpStatusCode StatusCode, JsonNode? Node)> RtdbGetWithStatusAsync(string path, string token)
+    {
         try
         {
-            using var resp = await _http.GetAsync($"{OnlineConfig.DatabaseUrl}/{path}.json?auth={Uri.EscapeDataString(token)}");
-            if (!resp.IsSuccessStatusCode) return null;
-            string body = await resp.Content.ReadAsStringAsync();
-            if (string.IsNullOrWhiteSpace(body) || body == "null") return null;
-            return JsonNode.Parse(body);
+            using var resp = await _http.GetAsync($"{OnlineConfig.DatabaseUrl}/{path}.json?auth={Uri.EscapeDataString(token)}").ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode) return (resp.StatusCode, null);
+            string body = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(body) || body == "null") return (resp.StatusCode, null);
+            return (resp.StatusCode, JsonNode.Parse(body));
         }
-        catch { return null; }
+        catch { return (HttpStatusCode.ServiceUnavailable, null); }
     }
 
     private async Task<bool> RtdbPutAsync(string path, object payload, string token)
     {
-        var (ok, _) = await RtdbPutWithErrorAsync(path, payload, token);
+        var (ok, _) = await RtdbPutWithErrorAsync(path, payload, token).ConfigureAwait(false);
         return ok;
     }
 
@@ -1153,10 +1246,10 @@ public sealed class LobbySyncService : IDisposable
         try
         {
             using var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
-            using var resp = await _http.PutAsync($"{OnlineConfig.DatabaseUrl}/{path}.json?auth={Uri.EscapeDataString(token)}", content);
+            using var resp = await _http.PutAsync($"{OnlineConfig.DatabaseUrl}/{path}.json?auth={Uri.EscapeDataString(token)}", content).ConfigureAwait(false);
             if (resp.IsSuccessStatusCode)
                 return (true, null);
-            string body = await resp.Content.ReadAsStringAsync();
+            string body = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
             return (false, $"{(int)resp.StatusCode} {body}");
         }
         catch (Exception ex)

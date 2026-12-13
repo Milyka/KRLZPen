@@ -234,9 +234,10 @@ public sealed class ScreenCaptureService : IDisposable
                 Clipboard.SetDataObject(dataObj, copy: true);
                 return true;
             }
-            catch (COMException) when (attempt < 5)
+            catch (COMException)
             {
-                Thread.Sleep(25);
+                if (attempt < 5)
+                    Thread.Sleep(25);
             }
         }
 

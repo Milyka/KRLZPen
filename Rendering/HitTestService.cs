@@ -221,6 +221,23 @@ public static class HitTestService
                    DistanceToSegment(pt, p2, line.End) <= tol;
         }
 
+        if (line.Kind is LineShapeKind.BraceBracketLine or LineShapeKind.DimensionLine)
+        {
+            float dx = line.End.X - line.Start.X;
+            float dy = line.End.Y - line.Start.Y;
+            float len = MathF.Sqrt(dx * dx + dy * dy);
+            if (len > 1f)
+            {
+                float nx = -dy / len;
+                float ny = dx / len;
+                float depth = Math.Clamp(len * 0.08f, 12f, 28f);
+                var mid = new SKPoint((line.Start.X + line.End.X) * 0.5f + nx * depth, (line.Start.Y + line.End.Y) * 0.5f + ny * depth);
+                if (DistanceToSegment(pt, line.Start, mid) <= tol + 6f ||
+                    DistanceToSegment(pt, mid, line.End) <= tol + 6f)
+                    return true;
+            }
+        }
+
         return DistanceToSegment(pt, line.Start, line.End) <= tol;
     }
 
@@ -235,7 +252,17 @@ public static class HitTestService
         if (shape.FillStyle != ShapeFillStyle.NoFill)
         {
             var path = shape.GetCachedPath();
-            return path.Contains(pt.X, pt.Y) || r.Contains(pt);
+            if (path.Contains(pt.X, pt.Y))
+                return true;
+            // Also allow hitting the outer stroke rim around thin/hollow filled shapes
+            if (shape.OutlineStyle != ShapeOutlineStyle.NoOutline)
+            {
+                using var fillStroke = new SKPaint { Style = SKPaintStyle.Stroke, StrokeWidth = tol * 2f };
+                using var rimPath = new SKPath();
+                if (fillStroke.GetFillPath(path, rimPath) && rimPath.Contains(pt.X, pt.Y))
+                    return true;
+            }
+            return false;
         }
 
         if (shape.Kind == GeometricShapeKind.Ellipse)

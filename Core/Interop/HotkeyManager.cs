@@ -37,6 +37,10 @@ public sealed class HotkeyManager : IDisposable
     private IntPtr _hwnd;
     private HwndSource? _hwndSource;
     private bool _escapeRegistered;
+    private bool _suspended;
+    private KeyBindingConfig? _lastConfig;
+    private bool _lastGamingSafeMode;
+    private bool _desiredEscapeEnabled;
     private bool _disposed;
 
     public IReadOnlyCollection<HotkeyAction> FailedActions => _failedActions;
@@ -61,6 +65,9 @@ public sealed class HotkeyManager : IDisposable
     /// </summary>
     public void ApplyBindings(KeyBindingConfig config, bool gamingSafeMode)
     {
+        _lastConfig = config;
+        _lastGamingSafeMode = gamingSafeMode;
+
         if (_disposed || _hwnd == IntPtr.Zero)
             return;
 
@@ -68,6 +75,9 @@ public sealed class HotkeyManager : IDisposable
             _ = NativeMethods.UnregisterHotKey(_hwnd, id);
         _registeredIds.Clear();
         _failedActions.Clear();
+
+        if (_suspended)
+            return;
 
         foreach (var action in KeyBindingConfig.RemappableActions)
         {
@@ -97,13 +107,49 @@ public sealed class HotkeyManager : IDisposable
         }
     }
 
+    /// <summary>
+    /// Temporarily suspends all global hotkeys (including Escape) while the user is capturing
+    /// a new keybinding in Settings, so pressing Escape or an existing shortcut never hijacks capture.
+    /// </summary>
+    public void SetSuspended(bool suspended)
+    {
+        if (_disposed || _hwnd == IntPtr.Zero || _suspended == suspended)
+            return;
+
+        _suspended = suspended;
+        if (suspended)
+        {
+            foreach (int id in _registeredIds)
+                _ = NativeMethods.UnregisterHotKey(_hwnd, id);
+            _registeredIds.Clear();
+
+            if (_escapeRegistered)
+            {
+                _ = NativeMethods.UnregisterHotKey(_hwnd, (int)HotkeyAction.Escape);
+                _escapeRegistered = false;
+            }
+        }
+        else
+        {
+            if (_lastConfig is not null)
+                ApplyBindings(_lastConfig, _lastGamingSafeMode);
+            if (_desiredEscapeEnabled)
+                SetEscapeCaptureEnabled(true);
+        }
+    }
+
     public void SetEscapeCaptureEnabled(bool enabled)
     {
-        if (_disposed || _hwnd == IntPtr.Zero || _escapeRegistered == enabled)
+        _desiredEscapeEnabled = enabled;
+        if (_disposed || _hwnd == IntPtr.Zero)
+            return;
+
+        bool actualEnabled = enabled && !_suspended;
+        if (_escapeRegistered == actualEnabled)
             return;
 
         int escId = (int)HotkeyAction.Escape;
-        if (enabled)
+        if (actualEnabled)
         {
             if (NativeMethods.RegisterHotKey(_hwnd, escId, NativeMethods.MOD_NOREPEAT, NativeMethods.VK_ESCAPE))
                 _escapeRegistered = true;

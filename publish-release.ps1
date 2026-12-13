@@ -56,10 +56,12 @@ $publishArgs = @(
     '-p:PublishSingleFile=true',
     '-p:PublishReadyToRun=true',
     '-p:IncludeNativeLibrariesForSelfExtract=true',
-    '-p:EnableCompressionInSingleFile=true',
     '-p:DebugSymbols=false',
     '-p:DebugType=None'
 )
+if (-not $FrameworkDependent) {
+    $publishArgs += '-p:EnableCompressionInSingleFile=true'
+}
 if ($Obfuscate) {
     $publishArgs += '-p:RunObfuscar=true'
 }

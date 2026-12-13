@@ -47,6 +47,9 @@ public sealed class UserSettingsData
     public float BrushSoftness { get; set; } = 0.65f;
     public float BrushTexture { get; set; } = 0.65f;
     public float PaintBrushFlow { get; set; } = 0.80f;
+    public float ShapeSize { get; set; } = 3.0f;
+    public float ShapeOpacity { get; set; } = 1.0f;
+    public float AreaEraserSize { get; set; } = 28.0f;
 
     // Marks, Stamps & Redact defaults
     public CounterFormat CounterFormat { get; set; } = CounterFormat.Numbers;
@@ -171,11 +174,14 @@ public static class SettingsStore
         state.PaintBrushProfile.Smoothing = SafeClamp(s.PaintBrushSmoothing, 0f, 1f, 0.55f);
         state.LastPencilKind = s.LastPencilKind;
         state.LastPaintBrushKind = s.LastPaintBrushKind;
-        state.ActiveBrush = s.LastPencilKind;
+        state.ActiveBrush = state.LastPencilKind;
         state.BrushNibAngleDegrees = SafeClamp(s.BrushNibAngleDegrees, 0f, 90f, 45f);
         state.BrushSoftness = SafeClamp(s.BrushSoftness, 0.1f, 1f, 0.65f);
         state.BrushTexture = SafeClamp(s.BrushTexture, 0.1f, 1f, 0.65f);
         state.PaintBrushFlow = SafeClamp(s.PaintBrushFlow, 0.15f, 1f, 0.80f);
+        state.ShapeProfile.Size = SafeClamp(s.ShapeSize, 1f, 60f, 3.0f);
+        state.ShapeProfile.Opacity = SafeClamp(s.ShapeOpacity, 0.1f, 1f, 1.0f);
+        state.AreaEraserProfile.Size = SafeClamp(s.AreaEraserSize, 6f, 120f, 28.0f);
 
         state.CounterFormat = s.CounterFormat;
         state.CounterAutoIncrement = s.CounterAutoIncrement;
@@ -239,6 +245,9 @@ public static class SettingsStore
             BrushSoftness = state.BrushSoftness,
             BrushTexture = state.BrushTexture,
             PaintBrushFlow = state.PaintBrushFlow,
+            ShapeSize = state.ShapeProfile.Size,
+            ShapeOpacity = state.ShapeProfile.Opacity,
+            AreaEraserSize = state.AreaEraserProfile.Size,
 
             CounterFormat = state.CounterFormat,
             CounterAutoIncrement = state.CounterAutoIncrement,

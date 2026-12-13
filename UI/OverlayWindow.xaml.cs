@@ -116,6 +116,9 @@ public partial class OverlayWindow : Window
     private OnlineAuthService? _onlineAuth;
     private LobbySyncService? _lobbySync;
     private uint? _lastDisplayAffinity;
+    private IntPtr _previousForegroundHwnd;
+    private bool _wasOverlayInteractive;
+    private readonly Dictionary<CanvasItem, string> _publishedLobbyStrokes = new();
 
     public void AttachOnlineServices(OnlineAuthService auth, LobbySyncService lobbySync)
     {
@@ -132,6 +135,8 @@ public partial class OverlayWindow : Window
             Dispatcher.BeginInvoke(OnLobbyStateChanged);
             return;
         }
+        if (_lobbySync is not { IsConnected: true })
+            _publishedLobbyStrokes.Clear();
         UpdateCaptureExclusionAffinity();
         SkiaCanvas.InvalidateVisual();
     }
@@ -143,10 +148,44 @@ public partial class OverlayWindow : Window
             Dispatcher.BeginInvoke(() => OnLobbyEndedWithNotice(reason));
             return;
         }
-        string key = reason == "kicked" ? "online.toast_kicked" : "online.toast_closed";
-        ShowToast(L.T(key), 3.0);
+        _publishedLobbyStrokes.Clear();
+        if (IsVisible)
+        {
+            string key = reason == "kicked" ? "online.toast_kicked" : "online.toast_closed";
+            ShowToast(L.T(key), 3.0);
+        }
         UpdateCaptureExclusionAffinity();
         SkiaCanvas.InvalidateVisual();
+    }
+
+    private void SyncRemovedLobbyStrokes()
+    {
+        if (_publishedLobbyStrokes.Count == 0 || _lobbySync is not { IsConnected: true })
+            return;
+
+        var live = new HashSet<CanvasItem>();
+        foreach (var layer in _layerManager.Layers)
+        {
+            foreach (var it in layer.Items)
+                live.Add(it);
+        }
+
+        List<CanvasItem>? removed = null;
+        foreach (var kv in _publishedLobbyStrokes)
+        {
+            if (!live.Contains(kv.Key))
+            {
+                removed ??= [];
+                removed.Add(kv.Key);
+            }
+        }
+
+        if (removed is null) return;
+        foreach (var item in removed)
+        {
+            if (_publishedLobbyStrokes.Remove(item, out var strokeId))
+                _ = _lobbySync.DeleteStrokeAsync(strokeId);
+        }
     }
 
     private void TryPublishItemToLobby(CanvasItem item)
@@ -158,9 +197,16 @@ public partial class OverlayWindow : Window
         if (target.Width < 10f || target.Height < 10f)
             return;
 
+        // Do not clamp & smear strokes drawn completely on a different monitor
+        var itemBounds = item.GetBounds();
+        if (!itemBounds.IntersectsWith(target))
+            return;
+
         SKPoint ToNorm(SKPoint p) => new(
             Math.Clamp((p.X - target.Left) / target.Width, 0f, 1f),
             Math.Clamp((p.Y - target.Top) / target.Height, 0f, 1f));
+
+        float opacity = Math.Clamp(item.Opacity / 255f, 0.05f, 1f);
 
         switch (item)
         {
@@ -168,22 +214,38 @@ public partial class OverlayWindow : Window
             {
                 string tool = stroke.Brush == BrushKind.Marker ? "highlighter" : "pen";
                 var pts = stroke.Samples.Select(s => ToNorm(new SKPoint(s.X, s.Y))).ToList();
-                _ = _lobbySync.PublishStrokeAsync(tool, stroke.Color, stroke.StrokeWidth, pts);
+                string sid = LobbySyncService.GenerateStrokeId();
+                _publishedLobbyStrokes[item] = sid;
+                _ = _lobbySync.PublishLiveStrokeAsync(sid, tool, stroke.Color, stroke.StrokeWidth, pts, opacity);
                 break;
             }
             case LineShapeItem line:
             {
                 string tool = line.Kind is LineShapeKind.Arrow or LineShapeKind.DoubleArrow or LineShapeKind.CurvedArrow or LineShapeKind.ElbowArrow
                     ? "arrow" : "pen";
-                _ = _lobbySync.PublishStrokeAsync(tool, line.Color, line.StrokeWidth, [ToNorm(line.Start), ToNorm(line.End)]);
+                string sid = LobbySyncService.GenerateStrokeId();
+                _publishedLobbyStrokes[item] = sid;
+                _ = _lobbySync.PublishLiveStrokeAsync(sid, tool, line.Color, line.StrokeWidth, [ToNorm(line.Start), ToNorm(line.End)], opacity);
                 break;
             }
             case GeometricShapeItem shape:
             {
                 var r = shape.Rect.Standardized;
                 string tool = shape.Kind == GeometricShapeKind.Ellipse ? "ellipse" : "rect";
-                _ = _lobbySync.PublishStrokeAsync(tool, shape.Color, shape.StrokeWidth,
-                    [ToNorm(new SKPoint(r.Left, r.Top)), ToNorm(new SKPoint(r.Right, r.Bottom))]);
+                string sid = LobbySyncService.GenerateStrokeId();
+                _publishedLobbyStrokes[item] = sid;
+                _ = _lobbySync.PublishLiveStrokeAsync(sid, tool, shape.Color, shape.StrokeWidth,
+                    [ToNorm(new SKPoint(r.Left, r.Top)), ToNorm(new SKPoint(r.Right, r.Bottom))], opacity);
+                break;
+            }
+            case VectorPathItem vp when vp.Points.Count >= 2:
+            {
+                var pts = vp.Points.Select(ToNorm).ToList();
+                if (vp.IsClosed && pts.Count >= 3)
+                    pts.Add(pts[0]);
+                string sid = LobbySyncService.GenerateStrokeId();
+                _publishedLobbyStrokes[item] = sid;
+                _ = _lobbySync.PublishLiveStrokeAsync(sid, "pen", vp.Color, vp.StrokeWidth, pts, opacity);
                 break;
             }
         }
@@ -257,13 +319,17 @@ public partial class OverlayWindow : Window
         _eyedropperBitmap = null;
         _state.StateVisualChanged -= OnStateVisualChanged;
         _layerManager.ActiveLayerChanged -= OnActiveLayerChanged;
+        if (_lobbySync is not null)
+        {
+            _lobbySync.LobbyStateChanged -= OnLobbyStateChanged;
+            _lobbySync.LobbyEndedWithNotice -= OnLobbyEndedWithNotice;
+        }
     }
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
         if (msg == NativeMethods.WM_DISPLAYCHANGE || msg == NativeMethods.WM_DPICHANGED)
         {
-            _lobbySync?.InvalidateMonitorCache();
             Dispatcher.BeginInvoke(SyncVirtualScreenBounds);
         }
         return IntPtr.Zero;
@@ -275,6 +341,7 @@ public partial class OverlayWindow : Window
         Top = SystemParameters.VirtualScreenTop;
         Width = SystemParameters.VirtualScreenWidth;
         Height = SystemParameters.VirtualScreenHeight;
+        _lobbySync?.InvalidateMonitorCache();
         SkiaCanvas.InvalidateVisual();
     }
 
@@ -283,6 +350,7 @@ public partial class OverlayWindow : Window
         ClearSelection();
         _hoveredEraseItem = null;
         CommitInlineTextEditor();
+        SyncRemovedLobbyStrokes();
         UpdateCaptureExclusionAffinity();
         UpdateAnimationLoopState();
         SkiaCanvas.InvalidateVisual();
@@ -313,10 +381,26 @@ public partial class OverlayWindow : Window
         UpdateCaptureExclusionAffinity();
 
         if (_state.IsSpotlightActive || _state.IsZoomActive || _state.ActiveTool is ToolType.Eyedropper or ToolType.AreaEraser)
+        {
             SyncCursorFromSystem();
+            if (_state.ActiveTool == ToolType.Eyedropper)
+                SampleEyedropperPixel();
+        }
 
         UpdateAnimationLoopState();
         SkiaCanvas.InvalidateVisual();
+    }
+
+    private bool IsOwnAppWindow(IntPtr candidate)
+    {
+        if (candidate == IntPtr.Zero) return false;
+        if (candidate == _hwnd) return true;
+        foreach (Window w in Application.Current.Windows)
+        {
+            if (new WindowInteropHelper(w).Handle == candidate)
+                return true;
+        }
+        return false;
     }
 
     public void UpdateWindowInteractivity()
@@ -325,6 +409,14 @@ public partial class OverlayWindow : Window
             return;
 
         bool interactive = _state.IsOverlayInteractive;
+        if (interactive && !_wasOverlayInteractive)
+        {
+            IntPtr fg = NativeMethods.GetForegroundWindow();
+            if (fg != IntPtr.Zero && !IsOwnAppWindow(fg) && NativeMethods.IsWindow(fg))
+                _previousForegroundHwnd = fg;
+        }
+        _wasOverlayInteractive = interactive;
+
         // Keep WS_EX_NOACTIVATE set unless DrawMode is actively engaged, so Spotlight / Zoom / Click-Through
         // never steal keyboard/mouse focus from games or foreground applications!
         bool allowActivate = _state.IsDrawMode || _state.BackdropMode != CanvasBackdropMode.Transparent;
@@ -332,10 +424,15 @@ public partial class OverlayWindow : Window
 
         NativeMethods.ApplyToolWindowStyle(_hwnd, noActivate: !allowActivate, clickThrough: !interactive);
 
-        if (!interactive && _state.PinnedWindowHandle != IntPtr.Zero && NativeMethods.IsWindow(_state.PinnedWindowHandle))
+        // Return Win32 keyboard focus to the underlying game/window even when Window-Pin is OFF!
+        if (!interactive && NativeMethods.GetForegroundWindow() == _hwnd)
         {
-            if (NativeMethods.GetForegroundWindow() == _hwnd)
-                _ = NativeMethods.SetForegroundWindow(_state.PinnedWindowHandle);
+            IntPtr targetHwnd = (_state.PinnedWindowHandle != IntPtr.Zero && NativeMethods.IsWindow(_state.PinnedWindowHandle))
+                ? _state.PinnedWindowHandle
+                : (_previousForegroundHwnd != IntPtr.Zero && NativeMethods.IsWindow(_previousForegroundHwnd) ? _previousForegroundHwnd : IntPtr.Zero);
+
+            if (targetHwnd != IntPtr.Zero)
+                _ = NativeMethods.SetForegroundWindow(targetHwnd);
         }
     }
 
@@ -395,43 +492,44 @@ public partial class OverlayWindow : Window
             ToolType.Select => Cursors.Arrow,
             ToolType.Text => Cursors.IBeam,
             ToolType.ObjectEraser => Cursors.Hand,
-            ToolType.Stamp or ToolType.Checkmark or ToolType.Cross or ToolType.Question or ToolType.Exclamation or ToolType.StarPin => Cursors.Hand,
+            ToolType.Stamp or ToolType.CustomStamp or ToolType.Checkmark or ToolType.Cross or ToolType.Question or ToolType.Exclamation or ToolType.StarPin => Cursors.Hand,
             _ => Cursors.Cross
         };
     }
 
     public void ApplyColorToSelection(SKColor newColor, ColorSlot slot)
     {
+        if (_selectedItem is not null)
+        {
+            var before = _selectedItem.CaptureSnapshot();
+            if (slot == ColorSlot.Primary)
+                _selectedItem.Color = newColor;
+            else
+                _selectedItem.FillColor = newColor;
+            var after = _selectedItem.CaptureSnapshot();
+
+            _layerManager.ActiveContext.Undo.PushExecuted(new ModifyItemCommand(_selectedItem, before, after));
+            _layerManager.SyncStateFromActiveLayer();
+        }
+
         if (_textEditorBox is not null)
             SyncInlineEditorStyle();
 
-        if (_selectedItem is null)
-            return;
-
-        var before = _selectedItem.CaptureSnapshot();
-        if (slot == ColorSlot.Primary)
-            _selectedItem.Color = newColor;
-        else
-            _selectedItem.FillColor = newColor;
-        var after = _selectedItem.CaptureSnapshot();
-
-        _layerManager.ActiveContext.Undo.PushExecuted(new ModifyItemCommand(_selectedItem, before, after));
-        _layerManager.SyncStateFromActiveLayer();
         SkiaCanvas.InvalidateVisual();
     }
 
     public void ApplyLiveColorPreviewToSelection(SKColor newColor, ColorSlot slot)
     {
+        if (_selectedItem is not null)
+        {
+            if (slot == ColorSlot.Primary)
+                _selectedItem.Color = newColor;
+            else
+                _selectedItem.FillColor = newColor;
+        }
+
         if (_textEditorBox is not null)
             SyncInlineEditorStyle();
-
-        if (_selectedItem is null)
-            return;
-
-        if (slot == ColorSlot.Primary)
-            _selectedItem.Color = newColor;
-        else
-            _selectedItem.FillColor = newColor;
 
         SkiaCanvas.InvalidateVisual();
     }
@@ -525,6 +623,7 @@ public partial class OverlayWindow : Window
             case MarkStampItem mark:
                 mark.FillColor = _state.SecondaryColor;
                 mark.VisualStyle = _state.StampVisualStyle;
+                mark.RotationDegrees = _state.StampDefaultTiltDegrees;
                 if (mark.IsVectorMark)
                 {
                     mark.MarkFrame = _state.MarkFrameStyle;
@@ -621,6 +720,7 @@ public partial class OverlayWindow : Window
         _state.TextLineHeight = text.LineHeightMultiplier;
         _state.TextBackgroundOpacity = text.BackgroundOpacity;
         _state.TextCornerRadius = text.CornerRadius;
+        _state.SecondaryColor = text.FillColor;
     }
 
     public void DeleteSelection()
@@ -844,7 +944,10 @@ public partial class OverlayWindow : Window
                 if (def is not null)
                 {
                     _state.SelectedCustomStampId = def.Id;
-                    float half = 40f * _state.StampScale;
+                    float baseSize = 80f * _state.StampScale;
+                    float aspect = def.Height > 0 ? Math.Clamp((float)def.Width / def.Height, 0.25f, 4f) : 1f;
+                    float halfW = (aspect >= 1f ? baseSize : baseSize * aspect) * 0.5f;
+                    float halfH = (aspect >= 1f ? baseSize / aspect : baseSize) * 0.5f;
                     _activePreviewItem = new CustomStampItem
                     {
                         StampId = def.Id,
@@ -852,9 +955,13 @@ public partial class OverlayWindow : Window
                         TintWithBrushColor = def.TintWithBrushColor,
                         Color = _state.PrimaryColor,
                         Opacity = _state.EffectiveAlpha,
-                        Rect = new SKRect(pt.X - half, pt.Y - half, pt.X + half, pt.Y + half)
+                        Rect = new SKRect(pt.X - halfW, pt.Y - halfH, pt.X + halfW, pt.Y + halfH)
                     };
                     CaptureMouse();
+                }
+                else
+                {
+                    _isPointerDown = false;
                 }
                 break;
             }
@@ -1000,7 +1107,7 @@ public partial class OverlayWindow : Window
             case ToolType.CustomStamp when _activePreviewItem is CustomStampItem custom:
             {
                 float dist = HitTestService.Distance(_dragStart, pt);
-                if (dist >= 6f)
+                if (dist >= 12f)
                 {
                     var drag = TransformMath.ComputeNormalizedDragRect(_dragStart, pt, shiftHeld);
                     custom.Rect = drag.Rect;
@@ -1104,6 +1211,7 @@ public partial class OverlayWindow : Window
                     var afterItems = new List<CanvasItem>(layer.Items);
                     layer.Undo.PushExecuted(new ReplaceLayerItemsCommand(layer, _eraseBeforeItems, afterItems));
                     _layerManager.SyncStateFromActiveLayer();
+                    SyncRemovedLobbyStrokes();
                 }
                 _eraseBeforeItems = null;
                 _eraseModified = false;
@@ -1255,6 +1363,16 @@ public partial class OverlayWindow : Window
         {
             _state.SpotlightRadius += e.Delta > 0 ? 22f : -22f;
             e.Handled = true;
+            return;
+        }
+
+        bool ctrl = Keyboard.IsKeyDown(Key.LeftCtrl) || Keyboard.IsKeyDown(Key.RightCtrl);
+        if (ctrl && _state.IsDrawMode)
+        {
+            float step = _state.StrokeWidth >= 16f ? 3f : (_state.StrokeWidth >= 6f ? 1.5f : 0.5f);
+            _state.StrokeWidth = Math.Clamp(_state.StrokeWidth + (e.Delta > 0 ? step : -step), 1f, 60f);
+            ShowToast($"{_state.StrokeWidth:0.#} px", 0.8);
+            e.Handled = true;
         }
     }
 
@@ -1264,6 +1382,8 @@ public partial class OverlayWindow : Window
             return;
 
         bool ctrl = Keyboard.IsKeyDown(Key.LeftCtrl) || Keyboard.IsKeyDown(Key.RightCtrl);
+        bool shift = Keyboard.IsKeyDown(Key.LeftShift) || Keyboard.IsKeyDown(Key.RightShift);
+        bool alt = Keyboard.IsKeyDown(Key.LeftAlt) || Keyboard.IsKeyDown(Key.RightAlt);
 
         if (e.Key == Key.Escape)
         {
@@ -1272,16 +1392,24 @@ public partial class OverlayWindow : Window
             return;
         }
 
-        if (ctrl && e.Key == Key.Z)
+        if (ctrl && !shift && !alt && e.Key == Key.Z)
         {
             _layerManager.Undo();
+            SyncRemovedLobbyStrokes();
             e.Handled = true;
             return;
         }
 
-        if (ctrl && e.Key == Key.Y)
+        if (ctrl && !shift && !alt && e.Key == Key.Y)
         {
             _layerManager.Redo();
+            e.Handled = true;
+            return;
+        }
+
+        if (!ctrl && !shift && !alt && e.Key == Key.X && _state.IsDrawMode)
+        {
+            _state.SwapColors();
             e.Handled = true;
             return;
         }
@@ -1289,6 +1417,7 @@ public partial class OverlayWindow : Window
         if ((e.Key == Key.Delete || e.Key == Key.Back) && _selectedItem is not null)
         {
             DeleteSelection();
+            SyncRemovedLobbyStrokes();
             e.Handled = true;
             return;
         }
@@ -3027,7 +3156,7 @@ public partial class OverlayWindow : Window
                 isActivelyRotating,
                 _cursorLogical);
 
-            if (_lobbySync is { IsConnected: true })
+            if (!_state.IsDrawingsHidden && _lobbySync is { IsConnected: true })
             {
                 _renderer.DrawRemoteLobbyLayer(
                     canvas,

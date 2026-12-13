@@ -26,6 +26,9 @@ public static class IconFactory
         });
     public static UIElement CreateToolIcon(ToolType tool, Brush brush, double size = 15)
     {
+        if (tool == ToolType.CustomStamp)
+            return MakeStrokePath("M3,3 L8,3 L8,8 L3,8 Z M10,3 L15,3 L15,8 L10,8 Z M3,10 L8,10 L8,15 L3,15 Z M12.5,10 L12.5,15 M10,12.5 L15,12.5", brush, size, 1.45);
+
         if (tool.IsShapeTool())
             return CreateShapeGeometryIcon(tool, brush, size);
 

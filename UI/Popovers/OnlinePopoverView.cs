@@ -55,11 +55,13 @@ public sealed class OnlinePopoverView : Border
         {
             _isUnloaded = false;
             _lobby.LobbyStateChanged += OnLiveLobbyUpdated;
+            _auth.SessionChanged += OnAuthSessionChanged;
         };
         Unloaded += (_, _) =>
         {
             _isUnloaded = true;
             _lobby.LobbyStateChanged -= OnLiveLobbyUpdated;
+            _auth.SessionChanged -= OnAuthSessionChanged;
         };
 
         Child = new ScrollViewer
@@ -80,9 +82,28 @@ public sealed class OnlinePopoverView : Border
         return $"{_lobby.Meta.Code}|{_lobby.Meta.IsPrivate}|{_lobby.Meta.GlobalDrawLocked}|{membersKey}|{kickedKey}";
     }
 
+    private void SafeRefreshSelf()
+    {
+        if (!_isUnloaded && IsLoaded)
+            _onRefreshSelf();
+    }
+
+    private void OnAuthSessionChanged()
+    {
+        if (_isUnloaded) return;
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (!_isUnloaded && IsLoaded)
+            {
+                _onRefreshToolbar();
+                _onRefreshSelf();
+            }
+        });
+    }
+
     private void OnLiveLobbyUpdated()
     {
-        if (_isUnloaded || !IsLoaded || !_lobby.IsConnected)
+        if (_isUnloaded)
             return;
 
         string sig = ComputeLobbySignature();
@@ -92,7 +113,10 @@ public sealed class OnlinePopoverView : Border
         Dispatcher.BeginInvoke(() =>
         {
             if (!_isUnloaded && IsLoaded)
+            {
+                _onRefreshToolbar();
                 _onRefreshSelf();
+            }
         });
     }
 
@@ -148,26 +172,32 @@ public sealed class OnlinePopoverView : Border
             Margin = new Thickness(0, 0, 0, 8)
         });
 
-        var browserBtn = MakePrimaryButton(
+        Button? browserBtn = null;
+        browserBtn = MakePrimaryButton(
             _auth.IsAwaitingBrowserLogin ? L.T("online.waiting_browser") : L.T("online.signin_browser"),
             () => SafeRunAsync(async () =>
             {
                 if (_auth.IsAwaitingBrowserLogin)
                 {
                     _auth.CancelBrowserSignIn();
-                    _onRefreshSelf();
+                    SafeRefreshSelf();
                     return;
                 }
+                if (browserBtn is not null)
+                    browserBtn.Content = L.T("online.waiting_browser");
                 SetStatus(L.T("online.waiting_browser"), isError: false);
                 var (ok, err) = await _auth.SignInViaBrowserAsync();
                 if (ok)
                 {
                     _onRefreshToolbar();
-                    _onRefreshSelf();
+                    SafeRefreshSelf();
                 }
-                else if (err != "Cancelled")
+                else
                 {
-                    SetStatus(err ?? L.T("online.err_auth"), isError: true);
+                    if (browserBtn is not null)
+                        browserBtn.Content = L.T("online.signin_browser");
+                    if (err != "Cancelled")
+                        SetStatus(err ?? L.T("online.err_auth"), isError: true);
                 }
             }));
         card.Children.Add(browserBtn);
@@ -179,23 +209,32 @@ public sealed class OnlinePopoverView : Border
         var (emailWrap, emailBox) = MakeLabeledInputBox("you@example.com");
         var (passWrap, passBox) = MakeLabeledPasswordBox(L.IsRussian ? "Пароль" : "Password");
 
-        var emailBtn = MakeSecondaryButton(L.T("online.signin_email"), () => SafeRunAsync(async () =>
+        Button? emailBtn = null;
+        emailBtn = MakeSecondaryButton(L.T("online.signin_email"), () => SafeRunAsync(async () =>
         {
             if (string.IsNullOrWhiteSpace(emailBox.Text) || string.IsNullOrEmpty(passBox.Password))
             {
                 SetStatus(L.T("online.err_empty_creds"), isError: true);
                 return;
             }
+            if (emailBtn is not null) emailBtn.IsEnabled = false;
             SetStatus("...", isError: false);
-            var (ok, err) = await _auth.SignInWithEmailAsync(emailBox.Text, passBox.Password);
-            if (ok)
+            try
             {
-                _onRefreshToolbar();
-                _onRefreshSelf();
+                var (ok, err) = await _auth.SignInWithEmailAsync(emailBox.Text, passBox.Password);
+                if (ok)
+                {
+                    _onRefreshToolbar();
+                    SafeRefreshSelf();
+                }
+                else
+                {
+                    SetStatus(err ?? L.T("online.err_auth"), isError: true);
+                }
             }
-            else
+            finally
             {
-                SetStatus(err ?? L.T("online.err_auth"), isError: true);
+                if (emailBtn is not null) emailBtn.IsEnabled = true;
             }
         }));
 
@@ -286,16 +325,22 @@ public sealed class OnlinePopoverView : Border
         {
             if (createBtn is not null) createBtn.IsEnabled = false;
             SetStatus("...", isError: false);
-            var (ok, err) = await _lobby.CreateLobbyAsync(titleBox.Text, privCheck.IsChecked == true);
-            if (ok)
+            try
             {
-                _onRefreshToolbar();
-                _onRefreshSelf();
+                var (ok, err) = await _lobby.CreateLobbyAsync(titleBox.Text, privCheck.IsChecked == true);
+                if (ok)
+                {
+                    _onRefreshToolbar();
+                    SafeRefreshSelf();
+                }
+                else
+                {
+                    SetStatus(err ?? "Error", isError: true);
+                }
             }
-            else
+            finally
             {
                 if (createBtn is not null) createBtn.IsEnabled = true;
-                SetStatus(err ?? "Error", isError: true);
             }
         }));
         createStack.Children.Add(createBtn);
@@ -307,20 +352,29 @@ public sealed class OnlinePopoverView : Border
         var joinRow = new DockPanel();
         var (codeWrap, codeBox) = MakeLabeledInputBox("AB12CD");
         codeBox.CharacterCasing = CharacterCasing.Upper;
-        var joinBtn = MakeSecondaryButton(L.T("online.join_btn"), () => SafeRunAsync(async () =>
+        Button? joinBtn = null;
+        joinBtn = MakeSecondaryButton(L.T("online.join_btn"), () => SafeRunAsync(async () =>
         {
-            var (ok, reason) = await _lobby.JoinLobbyAsync(codeBox.Text);
-            if (ok)
+            if (joinBtn is not null) joinBtn.IsEnabled = false;
+            try
             {
-                _onRefreshToolbar();
-                if (_lobby.IsGuest && _onGuestLobbyJoined is not null)
-                    _onGuestLobbyJoined();
+                var (ok, reason) = await _lobby.JoinLobbyAsync(codeBox.Text);
+                if (ok)
+                {
+                    _onRefreshToolbar();
+                    if (_lobby.IsGuest && _onGuestLobbyJoined is not null)
+                        _onGuestLobbyJoined();
+                    else
+                        SafeRefreshSelf();
+                }
                 else
-                    _onRefreshSelf();
+                {
+                    SetStatus(TranslateJoinReason(reason), isError: true);
+                }
             }
-            else
+            finally
             {
-                SetStatus(TranslateJoinReason(reason), isError: true);
+                if (joinBtn is not null) joinBtn.IsEnabled = true;
             }
         }));
         joinBtn.Width = 74;
@@ -663,24 +717,34 @@ public sealed class OnlinePopoverView : Border
                         {
                             var row = new DockPanel();
                             var actions = new StackPanel { Orientation = Orientation.Horizontal };
-                            var joinBtn = PopoverUi.CreatePillToggle(L.T("online.join_btn"), true, () => SafeRunAsync(async () =>
+                            Button? invJoinBtn = null;
+                            invJoinBtn = PopoverUi.CreatePillToggle(L.T("online.join_btn"), true, () => SafeRunAsync(async () =>
                             {
-                                var (ok, reason) = await _lobby.JoinLobbyAsync(inv.LobbyCode);
-                                if (ok)
+                                if (invJoinBtn is not null) invJoinBtn.IsEnabled = false;
+                                try
                                 {
-                                    await _auth.DismissLobbyInviteAsync(inv.InviteId);
-                                    _onRefreshToolbar();
-                                    if (_lobby.IsGuest && _onGuestLobbyJoined is not null)
-                                        _onGuestLobbyJoined();
+                                    var (ok, reason) = await _lobby.JoinLobbyAsync(inv.LobbyCode);
+                                    if (ok)
+                                    {
+                                        await _auth.DismissLobbyInviteAsync(inv.InviteId);
+                                        _onRefreshToolbar();
+                                        if (_lobby.IsGuest && _onGuestLobbyJoined is not null)
+                                            _onGuestLobbyJoined();
+                                        else
+                                            SafeRefreshSelf();
+                                    }
                                     else
-                                        _onRefreshSelf();
+                                    {
+                                        SetStatus(TranslateJoinReason(reason), isError: true);
+                                    }
                                 }
-                                else
+                                finally
                                 {
-                                    SetStatus(TranslateJoinReason(reason), isError: true);
+                                    if (invJoinBtn is not null) invJoinBtn.IsEnabled = true;
                                 }
                             }), minWidth: 46);
-                            joinBtn.Height = 22;
+                            invJoinBtn.Height = 22;
+                            var joinBtn = invJoinBtn;
 
                             var dismissBtn = PopoverUi.CreatePillToggle("✕", false, () => SafeRunAsync(async () =>
                             {

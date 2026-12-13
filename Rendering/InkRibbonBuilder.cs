@@ -42,10 +42,10 @@ public static class InkRibbonBuilder
             right[i] = new SKPoint(samples[i].X - nx * r, samples[i].Y - ny * r);
         }
 
-        TraceClosedRibbon(path, left, right, count);
+        TraceClosedRibbon(path, right, left, count);
 
-        path.AddCircle(samples[0].X, samples[0].Y, Math.Max(0.25f, samples[0].Radius));
-        path.AddCircle(samples[count - 1].X, samples[count - 1].Y, Math.Max(0.25f, samples[count - 1].Radius));
+        path.AddCircle(samples[0].X, samples[0].Y, Math.Max(0.25f, samples[0].Radius), SKPathDirection.Clockwise);
+        path.AddCircle(samples[count - 1].X, samples[count - 1].Y, Math.Max(0.25f, samples[count - 1].Radius), SKPathDirection.Clockwise);
 
         for (int i = 1; i < count - 1; i++)
         {
@@ -59,7 +59,7 @@ public static class InkRibbonBuilder
             {
                 float dot = (ax * bx + ay * by) / (al * bl);
                 if (dot < 0.72f)
-                    path.AddCircle(samples[i].X, samples[i].Y, Math.Max(0.25f, samples[i].Radius));
+                    path.AddCircle(samples[i].X, samples[i].Y, Math.Max(0.25f, samples[i].Radius), SKPathDirection.Clockwise);
             }
         }
 
@@ -99,10 +99,27 @@ public static class InkRibbonBuilder
             float ra = Math.Max(0.4f, a.Radius);
             float rb = Math.Max(0.4f, b.Radius);
 
-            path.MoveTo(a.X - ux * ra, a.Y - uy * ra);
-            path.LineTo(a.X + ux * ra, a.Y + uy * ra);
-            path.LineTo(b.X + ux * rb, b.Y + uy * rb);
-            path.LineTo(b.X - ux * rb, b.Y - uy * rb);
+            float p0x = a.X - ux * ra, p0y = a.Y - uy * ra;
+            float p1x = a.X + ux * ra, p1y = a.Y + uy * ra;
+            float p2x = b.X + ux * rb, p2y = b.Y + uy * rb;
+            float p3x = b.X - ux * rb, p3y = b.Y - uy * rb;
+
+            // Enforce consistent clockwise winding in Y-down space so overlapping segments never cancel out
+            float cross = ux * (b.Y - a.Y) - uy * (b.X - a.X);
+            if (cross >= 0f)
+            {
+                path.MoveTo(p0x, p0y);
+                path.LineTo(p1x, p1y);
+                path.LineTo(p2x, p2y);
+                path.LineTo(p3x, p3y);
+            }
+            else
+            {
+                path.MoveTo(p0x, p0y);
+                path.LineTo(p3x, p3y);
+                path.LineTo(p2x, p2y);
+                path.LineTo(p1x, p1y);
+            }
             path.Close();
         }
 
@@ -147,12 +164,21 @@ public static class InkRibbonBuilder
 
     public static SKShader CreateGraphiteShader(SKColor color, PencilLeadHardness hardness, float grainIntensity)
     {
-        SKBitmap grain = hardness switch
+        float g = Math.Clamp(grainIntensity, 0.1f, 1.0f);
+        float hardnessBias = hardness switch
         {
-            PencilLeadHardness.H2 => GraphiteFineBitmap.Value,
-            PencilLeadHardness.B6 => GraphiteCoarseBitmap.Value,
-            _ => grainIntensity > 0.65f ? GraphiteCoarseBitmap.Value : GraphiteMediumBitmap.Value
+            PencilLeadHardness.H2 => -0.22f,
+            PencilLeadHardness.HB => 0.0f,
+            PencilLeadHardness.B2 => 0.12f,
+            PencilLeadHardness.B6 => 0.25f,
+            _ => 0.0f
         };
+        float effectiveGrain = Math.Clamp(g + hardnessBias, 0f, 1f);
+        SKBitmap grain = effectiveGrain < 0.36f
+            ? GraphiteFineBitmap.Value
+            : effectiveGrain > 0.72f
+                ? GraphiteCoarseBitmap.Value
+                : GraphiteMediumBitmap.Value;
 
         float hardnessAlpha = hardness switch
         {
@@ -162,6 +188,8 @@ public static class InkRibbonBuilder
             PencilLeadHardness.B6 => 1.00f,
             _ => 0.80f
         };
+        // Smoothly modulate alpha with grainIntensity so the Paper Grain slider is responsive across all grades
+        hardnessAlpha = Math.Clamp(hardnessAlpha * (1.08f - g * 0.24f), 0.35f, 1.0f);
 
         var tinted = color.WithAlpha((byte)Math.Clamp((int)(color.Alpha * hardnessAlpha), 18, 255));
         using var colorShader = SKShader.CreateColor(tinted);

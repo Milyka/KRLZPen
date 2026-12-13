@@ -26,6 +26,7 @@ public sealed class TrayIconManager : IDisposable
     private IntPtr _hIconIdle;
     private IntPtr _hIconDrawMode;
     private bool _isDrawModeIconActive;
+    private string? _lastTooltip;
     private bool _added;
     private bool _disposed;
 
@@ -115,6 +116,7 @@ public sealed class TrayIconManager : IDisposable
         if (!_added || _disposed || _hwnd == IntPtr.Zero)
             return;
 
+        _lastTooltip = tip;
         var nid = new NativeMethods.NOTIFYICONDATA
         {
             cbSize = (uint)Marshal.SizeOf<NativeMethods.NOTIFYICONDATA>(),
@@ -133,13 +135,15 @@ public sealed class TrayIconManager : IDisposable
         {
             _added = false;
             AddTrayIcon();
+            if (!string.IsNullOrEmpty(_lastTooltip))
+                UpdateTooltip(_lastTooltip);
             return IntPtr.Zero;
         }
 
         if (msg == (int)TrayCallbackMsg)
         {
             int mouseMsg = unchecked((int)(long)lParam) & 0xFFFF;
-            if (mouseMsg == NativeMethods.WM_LBUTTONUP || mouseMsg == NativeMethods.WM_LBUTTONDBLCLK)
+            if (mouseMsg == NativeMethods.WM_LBUTTONUP)
             {
                 ToggleToolbarRequested?.Invoke();
                 handled = true;

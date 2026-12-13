@@ -74,6 +74,12 @@ public sealed class MarksPopoverView : StackPanel
         });
     }
 
+    private void SelectToolIfNotEditingSelection(ToolType tool)
+    {
+        if (_state.ActiveTool != ToolType.Select || !_state.HasSelection)
+            _onSelectTool(tool);
+    }
+
     private void AddTabButton(Grid grid, int col, MarksPopoverTab tab, string label)
     {
         bool active = _state.ActiveMarksTab == tab;
@@ -81,11 +87,11 @@ public sealed class MarksPopoverView : StackPanel
         {
             _state.ActiveMarksTab = tab;
             if (tab == MarksPopoverTab.Redact)
-                _onSelectTool(ToolType.BlurRedact);
+                SelectToolIfNotEditingSelection(ToolType.BlurRedact);
             else if (tab == MarksPopoverTab.Marks)
-                _onSelectTool(ToolType.Checkmark);
+                SelectToolIfNotEditingSelection(ToolType.Checkmark);
             else
-                _onSelectTool(ToolType.Stamp);
+                SelectToolIfNotEditingSelection(ToolType.Stamp);
             _onRefreshSelf();
         });
         btn.Height = 26;
@@ -121,7 +127,7 @@ public sealed class MarksPopoverView : StackPanel
             {
                 _state.StampMode = StampCategoryMode.Counter;
                 _state.CounterFormat = captured;
-                _onSelectTool(ToolType.Stamp);
+                SelectToolIfNotEditingSelection(ToolType.Stamp);
                 _onLiveStyleChanged();
                 _onRefreshSelf();
             }, minWidth: 74);

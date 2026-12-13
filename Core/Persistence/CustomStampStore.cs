@@ -167,21 +167,21 @@ public static class CustomStampStore
         try
         {
             Directory.CreateDirectory(StoreDirectory);
-            string id = !string.IsNullOrWhiteSpace(existingId)
-                ? existingId
+            string id = !string.IsNullOrWhiteSpace(existingId) && IsValidFileName($"{existingId}.png")
+                ? existingId.Trim()
                 : $"cs_{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds():x}_{Guid.NewGuid().ToString("N")[..6]}";
 
             string fileName = $"{id}.png";
             string spritePath = GetSpritePath(fileName);
             string tmpSprite = spritePath + ".tmp";
 
+            byte[] pngBytes;
             using (var img = SKImage.FromBitmap(sprite))
             using (var data = img.Encode(SKEncodedImageFormat.Png, 100))
             {
                 if (data is null) return null;
-                File.WriteAllBytes(tmpSprite, data.ToArray());
+                pngBytes = data.ToArray();
             }
-            File.Move(tmpSprite, spritePath, overwrite: true);
 
             string cleanName = string.IsNullOrWhiteSpace(name) ? "Custom Shape" : name.Trim();
             if (cleanName.Length > 36) cleanName = cleanName[..36];
@@ -200,13 +200,16 @@ public static class CustomStampStore
 
             lock (Sync)
             {
+                File.WriteAllBytes(tmpSprite, pngBytes);
+                File.Move(tmpSprite, spritePath, overwrite: true);
+
                 var list = _cachedList ?? GetAll().ToList();
                 list.RemoveAll(x => string.Equals(x.Id, id, StringComparison.OrdinalIgnoreCase));
                 list.Insert(0, def);
                 _cachedList = list;
 
-                if (BitmapCache.Remove(id, out var oldBmp))
-                    oldBmp.Dispose();
+                // Remove old entry from cache without disposing underneath any active render pass
+                BitmapCache.Remove(id);
 
                 SaveIndexLocked(list);
             }
@@ -282,6 +285,21 @@ public static class CustomStampStore
 
             if (convertToSilhouetteMask)
             {
+                // Detect if the image already uses alpha transparency (e.g., white icon on transparent PNG).
+                // Only strip white background by luminance when the source image is fully opaque (e.g. JPEG/BMP).
+                bool hasTransparentPixels = false;
+                for (int y = 0; y < output.Height && !hasTransparentPixels; y++)
+                {
+                    for (int x = 0; x < output.Width; x++)
+                    {
+                        if (output.GetPixel(x, y).Alpha < 220)
+                        {
+                            hasTransparentPixels = true;
+                            break;
+                        }
+                    }
+                }
+
                 for (int y = 0; y < output.Height; y++)
                 {
                     for (int x = 0; x < output.Width; x++)
@@ -289,9 +307,16 @@ public static class CustomStampStore
                         var px = output.GetPixel(x, y);
                         if (px.Alpha > 10)
                         {
-                            // For opaque non-transparent images (like JPEGs), treat near-white background as transparent
-                            float lum = (0.299f * px.Red + 0.587f * px.Green + 0.114f * px.Blue) / 255f;
-                            byte maskA = px.Alpha < 250 ? px.Alpha : (lum > 0.92f ? (byte)0 : (byte)255);
+                            byte maskA;
+                            if (hasTransparentPixels)
+                            {
+                                maskA = px.Alpha;
+                            }
+                            else
+                            {
+                                float lum = (0.299f * px.Red + 0.587f * px.Green + 0.114f * px.Blue) / 255f;
+                                maskA = lum > 0.92f ? (byte)0 : (byte)255;
+                            }
                             output.SetPixel(x, y, new SKColor(255, 255, 255, maskA));
                         }
                         else
@@ -326,9 +351,8 @@ public static class CustomStampStore
             list.Remove(match);
             _cachedList = list;
 
-            if (BitmapCache.Remove(id, out var oldBmp))
-                oldBmp.Dispose();
-
+            // Keep cached SKBitmap intact for already-placed canvas items in the current session,
+            // while removing the stamp definition & disk file so it no longer appears in the picker.
             try
             {
                 string path = GetSpritePath(match.FileName);

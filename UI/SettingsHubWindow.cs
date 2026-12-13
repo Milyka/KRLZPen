@@ -36,6 +36,7 @@ public sealed class SettingsHubWindow : Window
     private readonly AppState _state;
     private readonly Action _onSettingsChanged;
     private readonly Action<string>? _onSelectCustomStamp;
+    private readonly Action<bool>? _onHotkeyCaptureChanged;
 
     private IntPtr _hwnd;
     private HubTab _activeTab;
@@ -53,7 +54,7 @@ public sealed class SettingsHubWindow : Window
     private string _pixelTool = "pen"; // pen | eraser | bucket | pick
     private bool _mirrorX;
     private bool _mirrorY;
-    private bool _stampTintMode = true;
+    private bool _stampTintMode;
     private bool _isPixelPainting;
     private bool _isPixelRightErasing;
     private SKBitmap? _importedPreviewBitmap;
@@ -75,11 +76,13 @@ public sealed class SettingsHubWindow : Window
         AppState state,
         Action onSettingsChanged,
         Action<string>? onSelectCustomStamp = null,
-        HubTab initialTab = HubTab.General)
+        HubTab initialTab = HubTab.General,
+        Action<bool>? onHotkeyCaptureChanged = null)
     {
         _state = state;
         _onSettingsChanged = onSettingsChanged;
         _onSelectCustomStamp = onSelectCustomStamp;
+        _onHotkeyCaptureChanged = onHotkeyCaptureChanged;
         _activeTab = initialTab;
 
         Title = L.IsRussian ? "KRLZ Pen — Настройки и студия" : "KRLZ Pen — Settings & Studio";
@@ -119,12 +122,32 @@ public sealed class SettingsHubWindow : Window
     {
         _hwnd = new WindowInteropHelper(this).Handle;
         FluentBackdropHelper.Apply(this, !_state.IsLightTheme);
-        if (_state.IsObsStealthEnabled && _hwnd != IntPtr.Zero)
-            NativeMethods.SetWindowDisplayAffinity(_hwnd, NativeMethods.WDA_EXCLUDEFROMCAPTURE);
+        ApplyObsStealth();
+    }
+
+    public void ApplyObsStealth()
+    {
+        if (_hwnd != IntPtr.Zero)
+        {
+            uint affinity = _state.IsObsStealthEnabled
+                ? NativeMethods.WDA_EXCLUDEFROMCAPTURE
+                : NativeMethods.WDA_NONE;
+            NativeMethods.SetWindowDisplayAffinity(_hwnd, affinity);
+        }
+    }
+
+    private void SetCapturingAction(HotkeyAction? action)
+    {
+        bool was = _capturingAction.HasValue;
+        _capturingAction = action;
+        bool now = _capturingAction.HasValue;
+        if (was != now)
+            _onHotkeyCaptureChanged?.Invoke(now);
     }
 
     private void OnWindowClosed(object? sender, EventArgs e)
     {
+        SetCapturingAction(null);
         _state.KeyBindings.BindingsChanged -= OnBindingsChanged;
         L.LanguageChanged -= OnLanguageChanged;
         CustomStampStore.StampsChanged -= OnStampsChanged;
@@ -350,7 +373,7 @@ public sealed class SettingsHubWindow : Window
             ru ? "Прячет саму панель и поповеры от захвата экрана (рисунки на экране остаются видны)."
                : "Excludes KRLZ Pen floating panels from OBS and screen capture tools.",
             _state.IsObsStealthEnabled,
-            val => { _state.IsObsStealthEnabled = val; _onSettingsChanged(); }));
+            val => { _state.IsObsStealthEnabled = val; ApplyObsStealth(); _onSettingsChanged(); }));
 
         dailyStack.Children.Add(MakeSettingToggle(
             ru ? "Привязка слоёв к окнам (Window-Pin)" : "Per-Window Layer Pinning (Window-Pin)",
@@ -380,11 +403,11 @@ public sealed class SettingsHubWindow : Window
         appearanceRow.Children.Add(PopoverUi.CreatePillToggle(
             ru ? "Тёмная тема" : "Dark Theme",
             !_state.IsLightTheme,
-            () => { _state.IsLightTheme = false; FluentThemeManager.ApplyTheme(_state); _onSettingsChanged(); BuildChrome(); SwitchTab(HubTab.General); }));
+            () => { _state.IsLightTheme = false; FluentThemeManager.ApplyTheme(_state); FluentBackdropHelper.RefreshTheme(this, true); _onSettingsChanged(); BuildChrome(); SwitchTab(HubTab.General); }));
         appearanceRow.Children.Add(PopoverUi.CreatePillToggle(
             ru ? "Светлая тема" : "Light Theme",
             _state.IsLightTheme,
-            () => { _state.IsLightTheme = true; FluentThemeManager.ApplyTheme(_state); _onSettingsChanged(); BuildChrome(); SwitchTab(HubTab.General); }));
+            () => { _state.IsLightTheme = true; FluentThemeManager.ApplyTheme(_state); FluentBackdropHelper.RefreshTheme(this, false); _onSettingsChanged(); BuildChrome(); SwitchTab(HubTab.General); }));
         appearanceRow.Children.Add(new Border { Width = 16 });
         appearanceRow.Children.Add(PopoverUi.CreatePillToggle(
             "Русский",
@@ -458,7 +481,7 @@ public sealed class SettingsHubWindow : Window
         AddGuideRow(toolsCard, kb.GetDisplay(HotkeyAction.ToolMarks), ru ? "Штампы, номера и замазка (Blur)" : "Stamps, Counters & Blur",
             ru ? "Шаги 1-2-3, галочки, стикеры и быстрое размытие паролей/ников перед скрином." : "Step 1-2-3 badges, checkmarks, and instant password/name blur.");
         AddGuideRow(toolsCard, kb.GetDisplay(HotkeyAction.ToolText), ru ? "Текст" : "Text",
-            ru ? "Подписать что угодно прямо на экране. Enter — перенос, Ctrl+Enter — готово." : "Drop callouts anywhere. Enter for new line, Ctrl+Enter to finish.");
+            ru ? "Подписать что угодно прямо на экране. Enter — готово, Shift+Enter — новая строка." : "Drop callouts anywhere. Enter to finish, Shift+Enter for new line.");
         AddGuideRow(toolsCard, kb.GetDisplay(HotkeyAction.ToolLaser), ru ? "Лазерная указка" : "Laser Pointer",
             ru ? "Яркий след, который сам исчезает через пару секунд — идеально объяснять что-то голосом." : "Glowing pointer trail that fades out automatically — great on calls.");
         AddGuideRow(toolsCard, kb.GetDisplay(HotkeyAction.ToggleSpotlight), ru ? "Прожектор" : "Spotlight",
@@ -472,15 +495,15 @@ public sealed class SettingsHubWindow : Window
         var tricksCard = new StackPanel();
         AddGuideRow(tricksCard, "Ctrl + Z / Ctrl + Y", ru ? "Отменить / Вернуть" : "Undo / Redo",
             ru ? "Ошибся? Откатывай хоть на 50 шагов назад. После авто-выравнивания фигуры 1-й Ctrl+Z вернёт кривую линию от руки." : "Step back or forward anytime. After Hold-to-Snap, 1st Undo restores your raw hand stroke.");
-        AddGuideRow(tricksCard, "Shift + ЛКМ", ru ? "Идеально ровно" : "Snap Straight / Square",
+        AddGuideRow(tricksCard, ru ? "Shift + ЛКМ" : "Shift + LMB", ru ? "Идеально ровно" : "Snap Straight / Square",
             ru ? "Держи Shift, когда тянешь линию, стрелку, круг или квадрат — выйдет ровно под 15° или идеальный круг/квадрат." : "Hold Shift while drawing lines, circles, or boxes for exact 15° angles and perfect squares/circles.");
         AddGuideRow(tricksCard, ru ? "Зажать и не двигать ~1.5с" : "Hold Still ~1.5s", ru ? "Авто-выравнивание (Hold-to-Snap)" : "Auto-Snap Freehand",
             ru ? "Нарисовал от руки косой круг или стрелку, придержал мышку в конце — оно само станет ровным." : "Draw a rough circle or arrow and pause at the end — it snaps into a clean shape automatically.");
-        AddGuideRow(tricksCard, "Ctrl + Колёсико", ru ? "Быстрый размер кисти" : "Quick Brush Size",
+        AddGuideRow(tricksCard, ru ? "Ctrl + Колёсико" : "Ctrl + Wheel", ru ? "Быстрый размер кисти" : "Quick Brush Size",
             ru ? "Крути колёсико с зажатым Ctrl, чтобы менять толщину на лету, не залезая в ползунки." : "Scroll with Ctrl held to resize your brush on the fly.");
         AddGuideRow(tricksCard, "X", ru ? "Поменять Цвет 1 и Цвет 2" : "Swap Color 1 & Color 2",
             ru ? "Мгновенно меняет основной цвет линии и цвет заливки местами." : "Instantly flips stroke color and fill color.");
-        AddGuideRow(tricksCard, "Shift + Скриншот", ru ? "Сохранить скрин в PNG-файл" : "Save Screenshot to PNG",
+        AddGuideRow(tricksCard, ru ? "Shift + Скриншот" : "Shift + Screenshot", ru ? "Сохранить скрин в PNG-файл" : "Save Screenshot to PNG",
             ru ? "Обычный скриншот области копирует картинку в буфер (Ctrl+V в Discord/Telegram). Зажми Shift при выделении — ещё и сохранит PNG в «Изображения\\KRLZPen»!"
                : "Normal region screenshot copies to clipboard. Hold Shift while dragging to also save a PNG into Pictures\\KRLZPen!");
         AddGuideRow(tricksCard, ru ? "ПКМ по инструменту" : "Right-click Tool", ru ? "Открыть тонкие настройки" : "Open Tool Settings",
@@ -589,7 +612,7 @@ public sealed class SettingsHubWindow : Window
                 isActive: isCapturing,
                 onClick: () =>
                 {
-                    _capturingAction = isCapturing ? null : action;
+                    SetCapturingAction(isCapturing ? null : action);
                     RenderActiveTab();
                 },
                 minWidth: 165);
@@ -602,7 +625,7 @@ public sealed class SettingsHubWindow : Window
                 isActive: false,
                 onClick: () =>
                 {
-                    _capturingAction = null;
+                    SetCapturingAction(null);
                     kb.SetBinding(action, KeyBindingSpec.Empty);
                     _onSettingsChanged();
                 },
@@ -639,7 +662,7 @@ public sealed class SettingsHubWindow : Window
         Key key = e.Key == Key.System ? e.SystemKey : e.Key;
         if (key == Key.Escape)
         {
-            _capturingAction = null;
+            SetCapturingAction(null);
             e.Handled = true;
             RenderActiveTab();
             return;
@@ -654,11 +677,10 @@ public sealed class SettingsHubWindow : Window
         }
 
         var target = _capturingAction.Value;
-        _capturingAction = null;
+        SetCapturingAction(null);
         _state.KeyBindings.SetBinding(target, spec, clearConflicts: true);
         _onSettingsChanged();
         e.Handled = true;
-        RenderActiveTab();
     }
 
     // ──────────────────────────────────────────────────────────────────────────
@@ -757,9 +779,13 @@ public sealed class SettingsHubWindow : Window
             {
                 if (_pixelUndo.Count > 0)
                 {
+                    int prevSize = _pixelGridSize;
                     _pixelBuffer = _pixelUndo.Pop();
                     _pixelGridSize = _pixelBuffer.GetLength(0);
-                    RefreshPixelPreviewImage();
+                    if (_pixelGridSize != prevSize)
+                        RenderActiveTab();
+                    else
+                        RefreshPixelPreviewImage();
                 }
             }));
             mirrorRow.Children.Add(PopoverUi.CreatePillToggle(ru ? "Очистить" : "Clear", false, () =>
@@ -902,7 +928,9 @@ public sealed class SettingsHubWindow : Window
                     Width = 64,
                     Height = 64,
                     CornerRadius = new CornerRadius(8),
-                    Background = PopoverUi.MakeFrozenBrush(Color.FromArgb(40, 255, 255, 255)),
+                    Background = PopoverUi.MakeFrozenBrush(_state.IsLightTheme
+                        ? Color.FromArgb(24, 0x0F, 0x17, 0x2A)
+                        : Color.FromArgb(40, 255, 255, 255)),
                     HorizontalAlignment = HorizontalAlignment.Center,
                     Margin = new Thickness(0, 2, 0, 6)
                 };
@@ -1018,8 +1046,12 @@ public sealed class SettingsHubWindow : Window
         {
             if (_pixelTool != "pick")
                 PushPixelUndo();
-            _isPixelPainting = true;
-            _pixelCanvasImage.CaptureMouse();
+            // Bucket fill and color picker are single-click tools — never drag-flood on MouseMove
+            if (_pixelTool is "pen" or "eraser")
+            {
+                _isPixelPainting = true;
+                _pixelCanvasImage.CaptureMouse();
+            }
             ApplyPixelAtPoint(e.GetPosition(_pixelCanvasImage), forceErase: false);
             e.Handled = true;
         }
@@ -1186,7 +1218,15 @@ public sealed class SettingsHubWindow : Window
 
         var prepared = CustomStampStore.PrepareImportedImage(dlg.FileName, trimTransparentMargins: true, convertToSilhouetteMask: false);
         if (prepared is null)
+        {
+            MessageBox.Show(
+                this,
+                ru ? "Не удалось прочитать картинку. Попробуй PNG, JPG или WebP." : "Could not decode this image file. Try a standard PNG, JPG, or WebP.",
+                "KRLZ Pen",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
             return;
+        }
 
         _importedPreviewBitmap?.Dispose();
         _importedPreviewBitmap = prepared;
@@ -1207,15 +1247,36 @@ public sealed class SettingsHubWindow : Window
             isPixelArt = false;
             if (_stampTintMode)
             {
-                // Convert to clean white silhouette mask so SrcIn tinting paints it cleanly in Color 1
+                // Preserve alpha on transparent PNG icons; strip white background only on fully opaque images
+                bool hasTransparentPixels = false;
+                for (int y = 0; y < _importedPreviewBitmap.Height && !hasTransparentPixels; y++)
+                {
+                    for (int x = 0; x < _importedPreviewBitmap.Width; x++)
+                    {
+                        if (_importedPreviewBitmap.GetPixel(x, y).Alpha < 220)
+                        {
+                            hasTransparentPixels = true;
+                            break;
+                        }
+                    }
+                }
+
                 sprite = new SKBitmap(new SKImageInfo(_importedPreviewBitmap.Width, _importedPreviewBitmap.Height, SKColorType.Bgra8888, SKAlphaType.Premul));
                 for (int y = 0; y < _importedPreviewBitmap.Height; y++)
                 {
                     for (int x = 0; x < _importedPreviewBitmap.Width; x++)
                     {
                         var px = _importedPreviewBitmap.GetPixel(x, y);
-                        float lum = (0.299f * px.Red + 0.587f * px.Green + 0.114f * px.Blue) / 255f;
-                        byte a = px.Alpha < 250 ? px.Alpha : (lum > 0.92f ? (byte)0 : (byte)255);
+                        byte a;
+                        if (hasTransparentPixels)
+                        {
+                            a = px.Alpha;
+                        }
+                        else
+                        {
+                            float lum = (0.299f * px.Red + 0.587f * px.Green + 0.114f * px.Blue) / 255f;
+                            a = lum > 0.92f ? (byte)0 : (byte)255;
+                        }
                         sprite.SetPixel(x, y, a > 10 ? new SKColor(255, 255, 255, a) : SKColors.Transparent);
                     }
                 }

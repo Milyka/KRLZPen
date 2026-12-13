@@ -131,7 +131,7 @@ public sealed class LayerManager : IDisposable
         _state.PinnedWindowHandle = hwnd;
         _state.PinnedWindowLabel = _state.IsWindowPinEnabled
             ? FormatWindowLabel(title)
-            : "Global";
+            : (Core.Localization.L.IsRussian ? "Глобальный" : "Global");
 
         if (changed && _state.IsWindowPinEnabled)
         {
@@ -144,14 +144,18 @@ public sealed class LayerManager : IDisposable
     public void SetWindowPinMode(bool enabled)
     {
         _state.IsWindowPinEnabled = enabled;
-        if (enabled && _state.PinnedWindowHandle != IntPtr.Zero)
+        if (enabled && _state.PinnedWindowHandle != IntPtr.Zero && NativeMethods.IsWindow(_state.PinnedWindowHandle))
         {
             string title = NativeMethods.GetWindowTitle(_state.PinnedWindowHandle);
             _state.PinnedWindowLabel = FormatWindowLabel(title);
         }
         else
         {
-            _state.PinnedWindowLabel = enabled ? "Waiting..." : "Global";
+            if (enabled && _state.PinnedWindowHandle != IntPtr.Zero && !NativeMethods.IsWindow(_state.PinnedWindowHandle))
+                _state.PinnedWindowHandle = IntPtr.Zero;
+            _state.PinnedWindowLabel = enabled
+                ? (Core.Localization.L.IsRussian ? "Ожидание..." : "Waiting...")
+                : (Core.Localization.L.IsRussian ? "Глобальный" : "Global");
         }
 
         PruneDeadWindows();
@@ -161,6 +165,13 @@ public sealed class LayerManager : IDisposable
 
     public void PruneDeadWindows()
     {
+        if (_state.PinnedWindowHandle != IntPtr.Zero && !NativeMethods.IsWindow(_state.PinnedWindowHandle))
+        {
+            _state.PinnedWindowHandle = IntPtr.Zero;
+            if (_state.IsWindowPinEnabled)
+                _state.PinnedWindowLabel = Core.Localization.L.IsRussian ? "Ожидание..." : "Waiting...";
+        }
+
         if (_windowContexts.Count == 0)
             return;
 
@@ -257,6 +268,9 @@ public sealed class LayerManager : IDisposable
         }
 
         var target = ctx.Layers[index];
+        if (target.IsLocked)
+            return;
+
         ctx.Undo.ExecuteAndPush(new RemoveLayerCommand(ctx, target, index));
         SyncStateFromActiveLayer();
         ActiveLayerChanged?.Invoke();

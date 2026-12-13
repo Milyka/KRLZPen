@@ -19,9 +19,9 @@
     <SkipNamespace name="KRLZPen.UI" />
     <SkipNamespace name="KRLZPen.UI.Popovers" />
 
-    <!-- Preserve Win32 P/Invoke structs, delegates, and interop layouts -->
-    <SkipType name="KRLZPen.Core.Interop.NativeMethods" skipFields="true" skipMethods="true" skipProperties="true" />
-    <SkipType name="KRLZPen.Core.Interop.FluentBackdropHelper" skipFields="true" skipMethods="true" skipProperties="true" />
+    <!-- Preserve Win32 P/Invoke structs, delegates, HotkeyAction enum names, and online interop layouts -->
+    <SkipNamespace name="KRLZPen.Core.Interop" />
+    <SkipNamespace name="KRLZPen.Core.Online" />
 
     <!-- Preserve JSON settings DTOs, INotifyPropertyChanged models (AppState, ToolProfile), and JsonStringEnumConverter enums -->
     <SkipNamespace name="KRLZPen.Core.Persistence" />

@@ -117,7 +117,7 @@ public partial class PopoverWindow : Window
 
         while (hit is not null)
         {
-            if (hit is TextBox or PasswordBox or ComboBox or ComboBoxItem)
+            if (hit is TextBox or PasswordBox)
                 return true;
 
             if (hit is Visual or System.Windows.Media.Media3D.Visual3D)
@@ -142,12 +142,15 @@ public partial class PopoverWindow : Window
         NativeMethods.SetWindowDisplayAffinity(_hwnd, affinity);
     }
 
+    public event Action? PopoverHidden;
+
     public void ShowPopover(string key, UIElement content, FrameworkElement anchor, bool dockIsVertical, bool isInPlaceRefresh = false)
     {
         bool shouldAnimate = !isInPlaceRefresh && (!IsEffectivelyOpen || !string.Equals(ActivePopoverKey, key, StringComparison.Ordinal));
 
         _animationGeneration++;
         _isClosingAnimated = false;
+        PopoverHost.IsHitTestVisible = true;
         ActivePopoverKey = key;
         _lastAnchor = anchor;
         _lastDockVertical = dockIsVertical;
@@ -197,6 +200,7 @@ public partial class PopoverWindow : Window
         {
             _isClosingAnimated = false;
             PopoverHost.Content = null;
+            PopoverHidden?.Invoke();
             return;
         }
 
@@ -206,19 +210,24 @@ public partial class PopoverWindow : Window
         if (!animate)
         {
             _isClosingAnimated = false;
+            PopoverHost.IsHitTestVisible = true;
             PopoverAnimator.CancelAll(PopoverHost, HostScale, HostTranslate);
             PopoverHost.Content = null;
             Hide();
+            PopoverHidden?.Invoke();
             return;
         }
 
         _isClosingAnimated = true;
+        PopoverHost.IsHitTestVisible = false;
+        PopoverHidden?.Invoke();
         PopoverAnimator.PlayClose(PopoverHost, HostScale, HostTranslate, animate: true, () =>
         {
             if (_animationGeneration != gen)
                 return;
 
             _isClosingAnimated = false;
+            PopoverHost.IsHitTestVisible = true;
             PopoverHost.Content = null;
             if (IsVisible)
                 Hide();
@@ -232,6 +241,8 @@ public partial class PopoverWindow : Window
             return;
 
         var workArea = NativeMethods.GetMonitorWorkAreaDip(ownerWin);
+        MaxHeight = Math.Max(300, workArea.Height - 24);
+        PopoverScroll.MaxHeight = Math.Max(260, workArea.Height - 50);
 
         Point anchorTopLeftDip;
         try
