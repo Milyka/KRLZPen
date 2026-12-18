@@ -9,17 +9,22 @@ namespace KRLZPen.Core.Layers;
 public sealed class LayerData
 {
     public Guid Id { get; } = Guid.NewGuid();
+    public int DefaultSequenceNumber { get; }
     public string Name { get; set; }
     public bool IsVisible { get; set; } = true;
     public bool IsLocked { get; set; }
     public List<CanvasItem> Items { get; } = [];
     public UndoManager Undo { get; }
 
-    public LayerData(string name, UndoManager sharedUndo)
+    public LayerData(string name, UndoManager sharedUndo, int defaultSequenceNumber = 0)
     {
         Name = name;
         Undo = sharedUndo;
+        DefaultSequenceNumber = defaultSequenceNumber;
     }
+
+    public string GetDisplayName() =>
+        DefaultSequenceNumber > 0 ? LayerContext.FormatDefaultLayerName(DefaultSequenceNumber) : Name;
 }
 
 /// <summary>
@@ -35,11 +40,14 @@ public sealed class LayerContext
     public int ActiveLayerIndex { get; set; }
     public int NextStepNumber { get; set; } = 1;
 
+    public static string FormatDefaultLayerName(int seq) =>
+        Localization.L.IsRussian ? $"Слой {seq}" : $"Layer {seq}";
+
     public LayerContext(IntPtr windowHandle)
     {
         WindowHandle = windowHandle;
         Undo = new UndoManager(EnumerateAllLiveItems);
-        Layers.Add(new LayerData("Layer 1", Undo));
+        Layers.Add(new LayerData(FormatDefaultLayerName(1), Undo, defaultSequenceNumber: 1));
     }
 
     private IEnumerable<CanvasItem> EnumerateAllLiveItems()
@@ -56,17 +64,22 @@ public sealed class LayerContext
         get
         {
             if (Layers.Count == 0)
-                Layers.Add(new LayerData("Layer 1", Undo));
+                Layers.Add(new LayerData(FormatDefaultLayerName(1), Undo, defaultSequenceNumber: 1));
             ActiveLayerIndex = Math.Clamp(ActiveLayerIndex, 0, Layers.Count - 1);
             return Layers[ActiveLayerIndex];
         }
     }
 
+    public LayerData CreateNewLayerObject()
+    {
+        int seq = _nextLayerSeq++;
+        return new LayerData(FormatDefaultLayerName(seq), Undo, defaultSequenceNumber: seq);
+    }
+
     public LayerData AddLayer()
     {
-        var layer = new LayerData($"Layer {_nextLayerSeq++}", Undo);
-        Layers.Add(layer);
-        ActiveLayerIndex = Layers.Count - 1;
+        var layer = CreateNewLayerObject();
+        Undo.ExecuteAndPush(new AddLayerCommand(this, layer));
         return layer;
     }
 
@@ -93,6 +106,23 @@ public sealed class LayerManager : IDisposable
     public LayerManager(AppState state)
     {
         _state = state;
+        _state.PropertyChanged += OnAppStatePropertyChanged;
+    }
+
+    private void OnAppStatePropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(AppState.IsWindowPinEnabled))
+        {
+            SyncStateFromActiveLayer();
+            ActiveLayerChanged?.Invoke();
+        }
+    }
+
+    public IEnumerable<LayerContext> EnumerateAllContexts()
+    {
+        yield return _globalContext;
+        foreach (var ctx in _windowContexts.Values)
+            yield return ctx;
     }
 
     public LayerContext ActiveContext
@@ -243,15 +273,8 @@ public sealed class LayerManager : IDisposable
         if (index < 0 || index >= ctx.Layers.Count || target < 0 || target >= ctx.Layers.Count)
             return;
 
-        var layer = ctx.Layers[index];
-        ctx.Layers.RemoveAt(index);
-        ctx.Layers.Insert(target, layer);
-
-        if (ctx.ActiveLayerIndex == index)
-            ctx.ActiveLayerIndex = target;
-        else if (ctx.ActiveLayerIndex == target)
-            ctx.ActiveLayerIndex = index;
-
+        ctx.Undo.ExecuteAndPush(new MoveLayerCommand(ctx, index, target));
+        SyncStateFromActiveLayer();
         ActiveLayerChanged?.Invoke();
     }
 
@@ -350,6 +373,34 @@ public sealed class LayerManager : IDisposable
         _state.NextStepNumber = ActiveContext.NextStepNumber;
     }
 
+    /// <summary>
+    /// Adds a newly placed stamp item to <paramref name="layer"/> and, if auto-increment is active,
+    /// groups the NextStepNumber increment into a single atomic Undo/Redo command.
+    /// </summary>
+    public void AddStampItemUndoable(LayerData layer, CanvasItem stampItem, bool didConsumeCounter, int stepBefore, int stepAfter)
+    {
+        var ctx = ActiveContext;
+        ICanvasCommand addCmd = new AddItemCommand(layer, stampItem);
+        if (didConsumeCounter && stepBefore != stepAfter)
+        {
+            var incCmd = new StepCounterIncrementCommand(ctx, stepBefore, stepAfter);
+            ctx.Undo.ExecuteAndPush(new CompositeCommand([addCmd, incCmd]));
+        }
+        else
+        {
+            ctx.Undo.ExecuteAndPush(addCmd);
+        }
+        SyncStateFromActiveLayer();
+    }
+
+    public int PeekAndAdvanceStepNumber(out int before, out int after)
+    {
+        var ctx = ActiveContext;
+        before = ctx.NextStepNumber;
+        after = before + 1;
+        return before;
+    }
+
     public int ConsumeNextStepNumber()
     {
         var ctx = ActiveContext;
@@ -362,13 +413,14 @@ public sealed class LayerManager : IDisposable
     private static string FormatWindowLabel(string title)
     {
         if (string.IsNullOrWhiteSpace(title))
-            return "Active Window";
+            return Localization.L.IsRussian ? "Активное окно" : "Active Window";
         const int maxLen = 20;
         return title.Length <= maxLen ? title : string.Concat(title.AsSpan(0, maxLen - 1), "…");
     }
 
     public void Dispose()
     {
+        _state.PropertyChanged -= OnAppStatePropertyChanged;
         _globalContext.DisposeAllItems();
         foreach (var ctx in _windowContexts.Values)
             ctx.DisposeAllItems();

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
@@ -21,6 +22,9 @@ namespace KRLZPen.UI;
 /// </summary>
 public sealed class AuthorSignatureWindow : Window
 {
+    private static readonly ConcurrentDictionary<int, BitmapImage> AvatarBitmapCache = new();
+    private static readonly FontFamily MonoFont = new("Cascadia Code, Consolas, Segoe UI");
+
     private readonly AppState _state;
     private IntPtr _hwnd;
 
@@ -107,10 +111,10 @@ public sealed class AuthorSignatureWindow : Window
         {
             Width = 348,
             Padding = new Thickness(18, 16, 18, 16),
-            Background = FluentThemeManager.GetBrush("FluentAcrylicTint", new SolidColorBrush(Color.FromArgb(228, 0x1B, 0x1D, 0x22))),
+            Background = FluentThemeManager.GetBrush("FluentAcrylicTint", PopoverUi.MakeFrozenBrush(Color.FromArgb(228, 0x1B, 0x1D, 0x22))),
             BorderBrush = FluentThemeManager.GetBrush("FluentElevationRim", PopoverUi.BorderSubtle),
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(8)
+            CornerRadius = FluentBackdropHelper.IsWindows11OrNewer ? new CornerRadius(8) : new CornerRadius(0)
         };
 
         var root = new StackPanel();
@@ -162,7 +166,7 @@ public sealed class AuthorSignatureWindow : Window
         });
 
         var badgeBg = report.IsOfficialBuild
-            ? new SolidColorBrush(Color.FromArgb(42, 0x3D, 0xDC, 0x84))
+            ? PopoverUi.MakeFrozenBrush(Color.FromArgb(42, 0x3D, 0xDC, 0x84))
             : PopoverUi.DangerSoft;
         var badgeFg = report.IsOfficialBuild
             ? PopoverUi.GreenAccent
@@ -236,7 +240,7 @@ public sealed class AuthorSignatureWindow : Window
         var valTxt = new TextBlock
         {
             Text = value,
-            FontFamily = mono ? new FontFamily("Cascadia Code, Consolas, Segoe UI") : PopoverUi.FluentFont,
+            FontFamily = mono ? MonoFont : PopoverUi.FluentFont,
             FontSize = mono ? 11 : 11.5,
             FontWeight = FontWeights.SemiBold,
             Foreground = PopoverUi.TextPrimary,
@@ -260,13 +264,18 @@ public sealed class AuthorSignatureWindow : Window
     {
         try
         {
-            var bmp = new BitmapImage();
-            bmp.BeginInit();
-            bmp.UriSource = new Uri("pack://application:,,,/Assets/krlzpen_icon.png", UriKind.Absolute);
-            bmp.DecodePixelWidth = (int)Math.Ceiling(size * 2);
-            bmp.CacheOption = BitmapCacheOption.OnLoad;
-            bmp.EndInit();
-            bmp.Freeze();
+            int decodePx = Math.Max(16, (int)Math.Ceiling(size * 2));
+            var bmp = AvatarBitmapCache.GetOrAdd(decodePx, static px =>
+            {
+                var decoded = new BitmapImage();
+                decoded.BeginInit();
+                decoded.UriSource = new Uri("pack://application:,,,/Assets/krlzpen_icon.png", UriKind.Absolute);
+                decoded.DecodePixelWidth = px;
+                decoded.CacheOption = BitmapCacheOption.OnLoad;
+                decoded.EndInit();
+                decoded.Freeze();
+                return decoded;
+            });
 
             return new Image
             {

@@ -36,6 +36,7 @@ public partial class ToolbarWindow : Window
     private int _windowStartLeftPhys;
     private int _windowStartTopPhys;
     private uint? _lastAffinity;
+    private (bool SignedIn, string? Handle, bool Connected, string? LobbyCode, int MemberCount) _lastOnlineDockState;
 
     public IntPtr Handle => _hwnd;
     public PopoverWindow Popover => _popover;
@@ -77,7 +78,7 @@ public partial class ToolbarWindow : Window
         Loaded += OnLoaded;
         Closed += OnWindowClosed;
         _state.PropertyChanged += OnStatePropertyChanged;
-        _state.KeyBindings.BindingsChanged += OnOnlineStateChanged;
+        _state.KeyBindings.BindingsChanged += OnKeyBindingsChanged;
         L.LanguageChanged += OnLanguageChanged;
 
         ApplyOrientation(_state.IsToolbarVertical);
@@ -119,6 +120,16 @@ public partial class ToolbarWindow : Window
         RefreshVisualStates();
     }
 
+    private void OnKeyBindingsChanged()
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(OnKeyBindingsChanged);
+            return;
+        }
+        RefreshVisualStates();
+    }
+
     private void OnOnlineStateChanged()
     {
         if (!Dispatcher.CheckAccess())
@@ -126,6 +137,18 @@ public partial class ToolbarWindow : Window
             Dispatcher.BeginInvoke(OnOnlineStateChanged);
             return;
         }
+
+        var snapshot = (
+            _onlineAuth is { IsSignedIn: true },
+            _onlineAuth?.CurrentSession?.Handle,
+            _lobbySync is { IsConnected: true },
+            _lobbySync?.Meta?.Code,
+            _lobbySync?.Members.Count ?? 0);
+
+        if (snapshot == _lastOnlineDockState)
+            return;
+
+        _lastOnlineDockState = snapshot;
         RefreshVisualStates();
     }
 
@@ -136,6 +159,7 @@ public partial class ToolbarWindow : Window
         _hwndSource?.AddHook(WndProc);
 
         NativeMethods.ApplyToolWindowStyle(_hwnd, noActivate: true, clickThrough: false);
+        OuterShell.CornerRadius = FluentBackdropHelper.IsWindows11OrNewer ? new CornerRadius(8) : new CornerRadius(0);
         bool acrylic = FluentBackdropHelper.Apply(this, !_state.IsLightTheme);
         FluentThemeManager.ApplyTheme(_state, acrylic);
         ApplyObsStealth();
@@ -164,7 +188,7 @@ public partial class ToolbarWindow : Window
         if (_lobbySync is not null)
             _lobbySync.LobbyStateChanged -= OnOnlineStateChanged;
         _state.PropertyChanged -= OnStatePropertyChanged;
-        _state.KeyBindings.BindingsChanged -= OnOnlineStateChanged;
+        _state.KeyBindings.BindingsChanged -= OnKeyBindingsChanged;
         L.LanguageChanged -= OnLanguageChanged;
         _popover.HidePopover(immediate: true);
     }
@@ -173,9 +197,12 @@ public partial class ToolbarWindow : Window
     {
         if (msg == NativeMethods.WM_GETMINMAXINFO && lParam != IntPtr.Zero)
         {
+            var dpi = VisualTreeHelper.GetDpi(this);
+            double sx = dpi.DpiScaleX > 0.2 ? dpi.DpiScaleX : 1.0;
+            double sy = dpi.DpiScaleY > 0.2 ? dpi.DpiScaleY : 1.0;
             var mmi = Marshal.PtrToStructure<NativeMethods.MINMAXINFO>(lParam);
-            mmi.ptMinTrackSize.X = 36;
-            mmi.ptMinTrackSize.Y = 36;
+            mmi.ptMinTrackSize.X = (int)Math.Round(36 * sx);
+            mmi.ptMinTrackSize.Y = (int)Math.Round(36 * sy);
             Marshal.StructureToPtr(mmi, lParam, true);
             handled = true;
             return IntPtr.Zero;
@@ -205,6 +232,12 @@ public partial class ToolbarWindow : Window
             return;
 
         UpdateLayout();
+        if (_hwnd != IntPtr.Zero && NativeMethods.GetWindowRect(_hwnd, out var rect))
+        {
+            NativeMethods.MoveWindowClampedPhysical(_hwnd, rect.Left, rect.Top);
+            return;
+        }
+
         var workArea = NativeMethods.GetMonitorWorkAreaDip(this);
         double w = ActualWidth > 1 ? ActualWidth : 48;
         double h = ActualHeight > 1 ? ActualHeight : 510;
@@ -356,6 +389,13 @@ public partial class ToolbarWindow : Window
         SetDockButtonState(BtnOnline, (_lobbySync is { IsConnected: true }) || _popover.ActivePopoverKey == "online");
         SetDockButtonState(BtnSettings, _popover.ActivePopoverKey == "settings");
 
+        _lastOnlineDockState = (
+            _onlineAuth is { IsSignedIn: true },
+            _onlineAuth?.CurrentSession?.Handle,
+            _lobbySync is { IsConnected: true },
+            _lobbySync?.Meta?.Code,
+            _lobbySync?.Members.Count ?? 0);
+
         OnlineIndicatorDot.Visibility = (_lobbySync is { IsConnected: true } || _onlineAuth is { IsSignedIn: true })
             ? Visibility.Visible
             : Visibility.Collapsed;
@@ -418,8 +458,8 @@ public partial class ToolbarWindow : Window
         // Dual Overlapping Color 1 (Stroke) & Color 2 (Fill) circular swatches
         var c1 = _state.PrimaryColor;
         var c2 = _state.SecondaryColor;
-        Color1Ring.Fill = new SolidColorBrush(Color.FromRgb(c1.Red, c1.Green, c1.Blue));
-        Color2Ring.Fill = new SolidColorBrush(Color.FromRgb(c2.Red, c2.Green, c2.Blue));
+        Color1Ring.Fill = PopoverUi.MakeFrozenBrush(Color.FromRgb(c1.Red, c1.Green, c1.Blue));
+        Color2Ring.Fill = PopoverUi.MakeFrozenBrush(Color.FromRgb(c2.Red, c2.Green, c2.Blue));
         Color2Ring.Opacity = _state.IsNoFill ? 0.28 : 1.0;
         ColorNoFillSlash.Visibility = _state.IsNoFill ? Visibility.Visible : Visibility.Collapsed;
 
@@ -748,10 +788,12 @@ public partial class ToolbarWindow : Window
             {
                 _overlayWindow.ApplyColorToSelection(col, _state.ActiveColorSlot);
                 RefreshVisualStates();
+                _onSaveSettings?.Invoke();
             },
             () =>
             {
                 _overlayWindow.ApplyStyleChangesToSelection();
+                _onSaveSettings?.Invoke();
                 OpenPopover("color", anchor, isInPlaceRefresh: true);
             },
             () => _overlayWindow.ApplyLiveStylePreviewToSelection(),
@@ -772,6 +814,7 @@ public partial class ToolbarWindow : Window
             {
                 _overlayWindow.CommitLiveStyleAdjustment();
                 RefreshVisualStates();
+                _onSaveSettings?.Invoke();
             }),
 
         "pencil" => new PencilPopoverView(
@@ -804,6 +847,7 @@ public partial class ToolbarWindow : Window
             {
                 _state.ActiveTool = eraserTool;
                 _state.IsDrawMode = true;
+                _onSaveSettings?.Invoke();
             },
             () => OpenPopover("eraser", anchor, isInPlaceRefresh: true)),
 
@@ -813,6 +857,7 @@ public partial class ToolbarWindow : Window
             {
                 _state.ActiveTool = tool;
                 _state.IsDrawMode = true;
+                _onSaveSettings?.Invoke();
             },
             () =>
             {
@@ -849,11 +894,19 @@ public partial class ToolbarWindow : Window
 
         "text" => new TextStylePopoverView(
             _state,
-            () => _overlayWindow.ApplyTextStyleToSelectionAndEditor(),
+            () =>
+            {
+                _overlayWindow.ApplyTextStyleToSelectionAndEditor();
+                _onSaveSettings?.Invoke();
+            },
             () => OpenPopover("text", anchor, isInPlaceRefresh: true),
             onBeginSliderDrag: () => _overlayWindow.BeginLiveStyleAdjustment(),
             onLiveSliderPreview: () => _overlayWindow.ApplyLiveTextStylePreviewToSelectionAndEditor(),
-            onCommitSliderDrag: () => _overlayWindow.CommitLiveStyleAdjustment()),
+            onCommitSliderDrag: () =>
+            {
+                _overlayWindow.CommitLiveStyleAdjustment();
+                _onSaveSettings?.Invoke();
+            }),
 
         "pres" => ToolPopovers.BuildPresentationPopover(
             _state,
@@ -862,6 +915,7 @@ public partial class ToolbarWindow : Window
             {
                 _state.ActiveTool = tool;
                 _state.IsDrawMode = true;
+                _onSaveSettings?.Invoke();
             },
             () =>
             {

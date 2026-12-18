@@ -10,8 +10,7 @@ namespace KRLZPen.Core.Interop;
 /// <summary>
 /// Enables genuine Windows 11 hardware-accelerated Fluent Acrylic (DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW)
 /// with native DWM rounded corners (DWMWCP_ROUND) and native elevation shadows on floating WPF chrome windows.
-/// Avoids SetWindowCompositionAttribute (which causes severe drag lag) and gracefully falls back on older Windows
-/// builds or when Transparency Effects are disabled in Windows Settings.
+/// Gracefully falls back to crisp opaque themed surfaces on Windows 10 (builds &lt; 22000) without black corner artifacts.
 /// </summary>
 public static class FluentBackdropHelper
 {
@@ -20,8 +19,9 @@ public static class FluentBackdropHelper
     private const int DWMWA_SYSTEMBACKDROP_TYPE = 38;
 
     private const int DWMWCP_ROUND = 2;
-
     private const int DWMSBT_TRANSIENTWINDOW = 3; // Genuine Win11 Acrylic
+
+    public static bool IsWindows11OrNewer => Environment.OSVersion.Version.Build >= 22000;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct MARGINS
@@ -75,11 +75,13 @@ public static class FluentBackdropHelper
     {
         window.WindowStyle = WindowStyle.None;
         window.AllowsTransparency = false;
-        window.Background = Brushes.Transparent;
+        window.Background = IsWindows11OrNewer
+            ? Brushes.Transparent
+            : new SolidColorBrush(Color.FromRgb(0x1C, 0x1D, 0x21));
 
         WindowChrome.SetWindowChrome(window, new WindowChrome
         {
-            GlassFrameThickness = new Thickness(-1),
+            GlassFrameThickness = IsWindows11OrNewer ? new Thickness(-1) : new Thickness(1),
             CaptionHeight = 0,
             ResizeBorderThickness = new Thickness(0),
             CornerRadius = new CornerRadius(0),
@@ -97,11 +99,25 @@ public static class FluentBackdropHelper
         if (hwnd == IntPtr.Zero)
             return false;
 
+        int darkValue = isDarkMode ? 1 : 0;
+        _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref darkValue, sizeof(int));
+
+        if (!IsWindows11OrNewer)
+        {
+            // Windows 10 lacks DWMWCP_ROUND: keep opaque window background so rounded inner Borders never show black corners
+            var fallbackColor = isDarkMode ? Color.FromRgb(0x1C, 0x1D, 0x21) : Color.FromRgb(0xF5, 0xF6, 0xFA);
+            var hwndSourceW10 = HwndSource.FromHwnd(hwnd);
+            if (hwndSourceW10?.CompositionTarget is not null)
+                hwndSourceW10.CompositionTarget.BackgroundColor = fallbackColor;
+            window.Background = new SolidColorBrush(fallbackColor);
+            return false;
+        }
+
         var hwndSource = HwndSource.FromHwnd(hwnd);
         if (hwndSource?.CompositionTarget is not null)
             hwndSource.CompositionTarget.BackgroundColor = Colors.Transparent;
 
-        // Extend DWM glass across the entire client area so WPF Transparent background reveals Acrylic
+        // Extend DWM glass across the entire client area on Win11 where DWMWCP_ROUND clips corners cleanly
         var margins = new MARGINS
         {
             cxLeftWidth = -1,
@@ -111,14 +127,10 @@ public static class FluentBackdropHelper
         };
         _ = DwmExtendFrameIntoClientArea(hwnd, ref margins);
 
-        int darkValue = isDarkMode ? 1 : 0;
-        _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref darkValue, sizeof(int));
-
         int cornerPref = DWMWCP_ROUND;
         _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref cornerPref, sizeof(int));
 
-        bool win11Supported = Environment.OSVersion.Version.Build >= 22621;
-        if (win11Supported)
+        if (Environment.OSVersion.Version.Build >= 22621)
         {
             int backdropType = DWMSBT_TRANSIENTWINDOW;
             int hr = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, ref backdropType, sizeof(int));

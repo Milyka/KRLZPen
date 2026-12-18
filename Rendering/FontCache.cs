@@ -5,11 +5,25 @@ using SkiaSharp;
 namespace KRLZPen.Rendering;
 
 /// <summary>
-/// Thread-safe cache for SKTypeface instances plus dynamic enumeration of installed Windows system fonts.
+/// Thread-safe case-insensitive cache for SKTypeface instances plus dynamic enumeration of installed Windows system fonts.
 /// </summary>
 public static class FontCache
 {
-    private static readonly ConcurrentDictionary<(string Family, bool Bold, bool Italic), SKTypeface> Cache = new();
+    private sealed class FontKeyComparer : IEqualityComparer<(string Family, bool Bold, bool Italic)>
+    {
+        public static readonly FontKeyComparer Instance = new();
+
+        public bool Equals((string Family, bool Bold, bool Italic) x, (string Family, bool Bold, bool Italic) y) =>
+            x.Bold == y.Bold &&
+            x.Italic == y.Italic &&
+            string.Equals(x.Family, y.Family, StringComparison.OrdinalIgnoreCase);
+
+        public int GetHashCode((string Family, bool Bold, bool Italic) obj) =>
+            HashCode.Combine(StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Family), obj.Bold, obj.Italic);
+    }
+
+    private static readonly ConcurrentDictionary<(string Family, bool Bold, bool Italic), SKTypeface> Cache =
+        new(FontKeyComparer.Instance);
     private static readonly Lazy<IReadOnlyList<string>> InstalledFamilies = new(LoadInstalledFamilies);
 
     public static IReadOnlyList<string> InstalledSystemFonts => InstalledFamilies.Value;
@@ -33,7 +47,7 @@ public static class FontCache
 
     public static SKTypeface GetTypeface(string familyName, bool bold, bool italic)
     {
-        string keyFamily = string.IsNullOrWhiteSpace(familyName) ? "Segoe UI" : familyName;
+        string keyFamily = string.IsNullOrWhiteSpace(familyName) ? "Segoe UI" : familyName.Trim();
         return Cache.GetOrAdd((keyFamily, bold, italic), static key =>
         {
             var weight = key.Bold ? SKFontStyleWeight.Bold : SKFontStyleWeight.Normal;
@@ -52,7 +66,8 @@ public static class FontCache
     public static SKFont CreateFont(string familyName, float size, bool bold, bool italic)
     {
         var tf = GetTypeface(familyName, bold, italic);
-        return new SKFont(tf, Math.Clamp(size, 6f, 200f))
+        float safeSize = float.IsFinite(size) ? Math.Clamp(size, 6f, 200f) : 14f;
+        return new SKFont(tf, safeSize)
         {
             Subpixel = true,
             Edging = SKFontEdging.Antialias

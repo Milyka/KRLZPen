@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -68,6 +69,24 @@ public sealed class BrushPopoverView : StackPanel
         previewCard.Height = 52;
         Children.Add(previewCard);
 
+        void OnStatePropChanged(object? s, PropertyChangedEventArgs e)
+        {
+            if (e.PropertyName is nameof(AppState.StrokeWidth) or nameof(AppState.StrokeOpacity) or nameof(AppState.PrimaryColor))
+            {
+                Dispatcher.BeginInvoke(() =>
+                {
+                    sizeBadge.Text = $"{_state.PaintBrushProfile.Size:0.#} px";
+                    RefreshLivePreview(currentBrush);
+                });
+            }
+        }
+        Loaded += (_, _) =>
+        {
+            _state.PropertyChanged -= OnStatePropChanged;
+            _state.PropertyChanged += OnStatePropChanged;
+        };
+        Unloaded += (_, _) => _state.PropertyChanged -= OnStatePropChanged;
+
         // 2. Vertical list of the 7 Artistic Paint Brushes
         Children.Add(PopoverUi.MakeSectionLabel(L.T("brushes.section.paint")));
 
@@ -87,7 +106,7 @@ public sealed class BrushPopoverView : StackPanel
         foreach (var brush in paintBrushes)
         {
             var captured = brush;
-            bool active = state.ActiveTool == ToolType.Brush && currentBrush == captured;
+            bool active = state.ActiveTool == ToolType.Brush && state.ActiveBrush == captured;
             brushList.Children.Add(PencilPopoverView.BuildBrushRow(captured, active, rowPreviewColor, () =>
             {
                 onSelectBrush(captured);

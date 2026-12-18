@@ -4,6 +4,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Threading;
 using KRLZPen.Core.Diagnostics;
 using KRLZPen.Core.Interop;
 using KRLZPen.Core.Layers;
@@ -36,10 +37,11 @@ public partial class OverlayWindow : Window
     private HwndSource? _hwndSource;
     private bool _isAnimationLoopRunning;
     private double _lastFrameTime;
-    private double _lastLiveRedactTime;
-    private readonly HashSet<Guid> _liveRedactInFlight = [];
+    private double _lastLobbyCursorCheckTime;
     private readonly HashSet<Guid> _redactReprocessInFlight = [];
     private readonly HashSet<Guid> _redactReprocessDirty = [];
+    private CanvasItem? _temporarilyHiddenForCapture;
+    private bool _suppressChromeForCapture;
 
     // Active drawing state
     private bool _isPointerDown;
@@ -92,6 +94,7 @@ public partial class OverlayWindow : Window
     private SelectionHandle _activeHandle = SelectionHandle.None;
     private object? _dragBeforeSnapshot;
     private SKRect _dragOriginalBounds;
+    private SKPoint _dragOriginalCenter;
     private bool _dragOriginalFlipH;
     private bool _dragOriginalFlipV;
     private double _dragOriginalRotation;
@@ -111,6 +114,8 @@ public partial class OverlayWindow : Window
     private TextBox? _textEditorBox;
     private TextCalloutItem? _editingExistingText;
     private object? _editingTextBeforeSnapshot;
+    private LayerContext? _editingTextContext;
+    private LayerData? _editingTextLayer;
 
     // Collaborative online screen lobby sync
     private OnlineAuthService? _onlineAuth;
@@ -138,6 +143,7 @@ public partial class OverlayWindow : Window
         if (_lobbySync is not { IsConnected: true })
             _publishedLobbyStrokes.Clear();
         UpdateCaptureExclusionAffinity();
+        UpdateAnimationLoopState();
         SkiaCanvas.InvalidateVisual();
     }
 
@@ -164,10 +170,13 @@ public partial class OverlayWindow : Window
             return;
 
         var live = new HashSet<CanvasItem>();
-        foreach (var layer in _layerManager.Layers)
+        foreach (var ctx in _layerManager.EnumerateAllContexts())
         {
-            foreach (var it in layer.Items)
-                live.Add(it);
+            foreach (var layer in ctx.Layers)
+            {
+                foreach (var it in layer.Items)
+                    live.Add(it);
+            }
         }
 
         List<CanvasItem>? removed = null;
@@ -186,6 +195,44 @@ public partial class OverlayWindow : Window
             if (_publishedLobbyStrokes.Remove(item, out var strokeId))
                 _ = _lobbySync.DeleteStrokeAsync(strokeId);
         }
+    }
+
+    private void SyncLobbyStrokesForActiveLayer()
+    {
+        if (_lobbySync is not { IsConnected: true })
+            return;
+
+        SyncRemovedLobbyStrokes();
+        if (!_lobbySync.SyncLocalStrokesToLobby)
+            return;
+
+        foreach (var item in _layerManager.ActiveLayer.Items)
+        {
+            if (!_publishedLobbyStrokes.ContainsKey(item))
+                TryPublishItemToLobby(item);
+        }
+    }
+
+    private bool HasFreshRemoteLobbyCursors()
+    {
+        if (_lobbySync is not { IsConnected: true })
+            return false;
+
+        var cursors = _lobbySync.RemoteCursors;
+        if (cursors.Count == 0)
+            return false;
+
+        string? ownUid = _onlineAuth?.CurrentSession?.Uid;
+        long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        for (int i = 0; i < cursors.Count; i++)
+        {
+            var c = cursors[i];
+            if (!string.IsNullOrEmpty(ownUid) && string.Equals(c.Uid, ownUid, StringComparison.Ordinal))
+                continue;
+            if (c.UpdatedAt <= 0 || nowMs - c.UpdatedAt <= 13_000)
+                return true;
+        }
+        return false;
     }
 
     private void TryPublishItemToLobby(CanvasItem item)
@@ -280,19 +327,47 @@ public partial class OverlayWindow : Window
         LostMouseCapture += OnOverlayLostMouseCapture;
     }
 
-    private void OnOverlayLostMouseCapture(object sender, MouseEventArgs e)
+    private void CancelActivePointerGesture()
     {
-        if (!_isPointerDown)
+        if (!_isPointerDown && _activePreviewItem is null && !_screenshotSelectionRect.HasValue && _activeHandle == SelectionHandle.None)
             return;
 
+        if (_selectedItem is not null && _activeHandle != SelectionHandle.None && _dragBeforeSnapshot is not null)
+        {
+            _selectedItem.RestoreSnapshot(_dragBeforeSnapshot);
+            UpdateSelectionContextBarPosition();
+        }
+
+        if (_eraseModified && _eraseBeforeItems is not null)
+        {
+            var layer = _layerManager.ActiveLayer;
+            layer.Items.Clear();
+            layer.Items.AddRange(_eraseBeforeItems);
+        }
+
         _isPointerDown = false;
+        _activeHandle = SelectionHandle.None;
+        _dragBeforeSnapshot = null;
+        _hasDraggedSelection = false;
         _activePreviewItem = null;
         _screenshotSelectionRect = null;
         _eraseBeforeItems = null;
         _eraseModified = false;
         ResetHoldToSnapState();
+
+        if (IsMouseCaptured)
+            ReleaseMouseCapture();
+
         UpdateAnimationLoopState();
         SkiaCanvas.InvalidateVisual();
+    }
+
+    private void OnOverlayLostMouseCapture(object sender, MouseEventArgs e)
+    {
+        if (!_isPointerDown)
+            return;
+
+        CancelActivePointerGesture();
     }
 
     public void SetZoomCaptureProvider(Func<SKPoint, float, float, SKBitmap?> provider)
@@ -328,7 +403,15 @@ public partial class OverlayWindow : Window
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
-        if (msg == NativeMethods.WM_DISPLAYCHANGE || msg == NativeMethods.WM_DPICHANGED)
+        if (msg == NativeMethods.WM_DPICHANGED)
+        {
+            // Prevent WPF/OS from resizing OverlayWindow using single-monitor suggested rect on mixed-DPI setups
+            handled = true;
+            Dispatcher.BeginInvoke(SyncVirtualScreenBounds);
+            return IntPtr.Zero;
+        }
+
+        if (msg == NativeMethods.WM_DISPLAYCHANGE)
         {
             Dispatcher.BeginInvoke(SyncVirtualScreenBounds);
         }
@@ -337,20 +420,42 @@ public partial class OverlayWindow : Window
 
     public void SyncVirtualScreenBounds()
     {
-        Left = SystemParameters.VirtualScreenLeft;
-        Top = SystemParameters.VirtualScreenTop;
-        Width = SystemParameters.VirtualScreenWidth;
-        Height = SystemParameters.VirtualScreenHeight;
+        int vx = NativeMethods.GetSystemMetrics(NativeMethods.SM_XVIRTUALSCREEN);
+        int vy = NativeMethods.GetSystemMetrics(NativeMethods.SM_YVIRTUALSCREEN);
+        int vw = Math.Max(64, NativeMethods.GetSystemMetrics(NativeMethods.SM_CXVIRTUALSCREEN));
+        int vh = Math.Max(64, NativeMethods.GetSystemMetrics(NativeMethods.SM_CYVIRTUALSCREEN));
+
+        if (_hwnd != IntPtr.Zero)
+        {
+            _ = NativeMethods.SetWindowPos(
+                _hwnd,
+                NativeMethods.HWND_TOPMOST,
+                vx,
+                vy,
+                vw,
+                vh,
+                NativeMethods.SWP_NOACTIVATE);
+        }
+        else
+        {
+            Left = SystemParameters.VirtualScreenLeft;
+            Top = SystemParameters.VirtualScreenTop;
+            Width = SystemParameters.VirtualScreenWidth;
+            Height = SystemParameters.VirtualScreenHeight;
+        }
+
         _lobbySync?.InvalidateMonitorCache();
         SkiaCanvas.InvalidateVisual();
     }
 
     private void OnActiveLayerChanged()
     {
+        if (_isPointerDown)
+            CancelActivePointerGesture();
         ClearSelection();
         _hoveredEraseItem = null;
         CommitInlineTextEditor();
-        SyncRemovedLobbyStrokes();
+        SyncLobbyStrokesForActiveLayer();
         UpdateCaptureExclusionAffinity();
         UpdateAnimationLoopState();
         SkiaCanvas.InvalidateVisual();
@@ -358,8 +463,16 @@ public partial class OverlayWindow : Window
 
     private void OnStateVisualChanged()
     {
-        if (!_state.IsDrawMode && _textEditorBorder is not null)
-            CommitInlineTextEditor();
+        if (!_state.IsDrawMode)
+        {
+            if (_isPointerDown)
+                CancelActivePointerGesture();
+            if (_textEditorBorder is not null)
+                CommitInlineTextEditor();
+            if (_selectedItem is not null)
+                ClearSelection();
+            _hoveredEraseItem = null;
+        }
 
         if (_state.ActiveTool != ToolType.Select && _selectedItem is not null)
             ClearSelection();
@@ -376,6 +489,10 @@ public partial class OverlayWindow : Window
             _eyedropperBitmap = null;
         }
 
+        EditorLayer.Visibility = (_state.IsDrawingsHidden || !_state.IsDrawMode)
+            ? Visibility.Collapsed
+            : Visibility.Visible;
+
         UpdateWindowInteractivity();
         UpdateCursor();
         UpdateCaptureExclusionAffinity();
@@ -383,7 +500,7 @@ public partial class OverlayWindow : Window
         if (_state.IsSpotlightActive || _state.IsZoomActive || _state.ActiveTool is ToolType.Eyedropper or ToolType.AreaEraser)
         {
             SyncCursorFromSystem();
-            if (_state.ActiveTool == ToolType.Eyedropper)
+            if (_state.IsDrawMode && _state.ActiveTool == ToolType.Eyedropper)
                 SampleEyedropperPixel();
         }
 
@@ -391,41 +508,27 @@ public partial class OverlayWindow : Window
         SkiaCanvas.InvalidateVisual();
     }
 
-    private bool IsOwnAppWindow(IntPtr candidate)
-    {
-        if (candidate == IntPtr.Zero) return false;
-        if (candidate == _hwnd) return true;
-        foreach (Window w in Application.Current.Windows)
-        {
-            if (new WindowInteropHelper(w).Handle == candidate)
-                return true;
-        }
-        return false;
-    }
-
     public void UpdateWindowInteractivity()
     {
         if (_hwnd == IntPtr.Zero)
             return;
 
-        bool interactive = _state.IsOverlayInteractive;
-        if (interactive && !_wasOverlayInteractive)
+        // Pass-Through Mode (IsDrawMode == false && Transparent backdrop) MUST keep WS_EX_TRANSPARENT active
+        // even when Spotlight or Zoom is enabled so mouse clicks & scroll wheels pass through to slides/apps/games!
+        bool captureInput = _state.IsDrawMode || _state.BackdropMode != CanvasBackdropMode.Transparent;
+        if (captureInput && !_wasOverlayInteractive)
         {
             IntPtr fg = NativeMethods.GetForegroundWindow();
-            if (fg != IntPtr.Zero && !IsOwnAppWindow(fg) && NativeMethods.IsWindow(fg))
+            if (fg != IntPtr.Zero && !NativeMethods.IsOwnProcessWindow(fg) && NativeMethods.IsWindow(fg))
                 _previousForegroundHwnd = fg;
         }
-        _wasOverlayInteractive = interactive;
+        _wasOverlayInteractive = captureInput;
 
-        // Keep WS_EX_NOACTIVATE set unless DrawMode is actively engaged, so Spotlight / Zoom / Click-Through
-        // never steal keyboard/mouse focus from games or foreground applications!
-        bool allowActivate = _state.IsDrawMode || _state.BackdropMode != CanvasBackdropMode.Transparent;
-        RootGrid.Background = interactive ? HitCaptureBrush : Brushes.Transparent;
+        RootGrid.Background = captureInput ? HitCaptureBrush : Brushes.Transparent;
+        NativeMethods.ApplyToolWindowStyle(_hwnd, noActivate: !captureInput, clickThrough: !captureInput);
 
-        NativeMethods.ApplyToolWindowStyle(_hwnd, noActivate: !allowActivate, clickThrough: !interactive);
-
-        // Return Win32 keyboard focus to the underlying game/window even when Window-Pin is OFF!
-        if (!interactive && NativeMethods.GetForegroundWindow() == _hwnd)
+        // Return Win32 keyboard focus to the underlying game/window whenever overlay stops capturing input
+        if (!captureInput && NativeMethods.IsOwnProcessWindow(NativeMethods.GetForegroundWindow()))
         {
             IntPtr targetHwnd = (_state.PinnedWindowHandle != IntPtr.Zero && NativeMethods.IsWindow(_state.PinnedWindowHandle))
                 ? _state.PinnedWindowHandle
@@ -436,28 +539,12 @@ public partial class OverlayWindow : Window
         }
     }
 
-    private bool HasActiveLiveRedactItems()
+    private static uint ComputeDesiredDisplayAffinity()
     {
-        foreach (var layer in _layerManager.Layers)
-        {
-            if (!layer.IsVisible)
-                continue;
-            foreach (var item in layer.Items)
-            {
-                if (item is BlurRedactItem r && r.IsLiveCapture && r.Mode != RedactMode.SolidBar)
-                    return true;
-            }
-        }
-        return false;
-    }
-
-    private uint ComputeDesiredDisplayAffinity()
-    {
-        bool exclude = _state.IsZoomActive ||
-                       (_state.IsDrawMode && _state.ActiveTool == ToolType.Eyedropper) ||
-                       HasActiveLiveRedactItems() ||
-                       (_lobbySync is { IsConnected: true });
-        return exclude ? NativeMethods.WDA_EXCLUDEFROMCAPTURE : NativeMethods.WDA_NONE;
+        // CRIT-02 fix: Never set WDA_EXCLUDEFROMCAPTURE on OverlayWindow — keeping WDA_NONE ensures
+        // Blur/Pixelate redactions, annotations, and the callout Zoom Magnifier remain 100% visible
+        // in OBS, Zoom, Discord, Teams, and Online Screen Lobbies with zero privacy exposure.
+        return NativeMethods.WDA_NONE;
     }
 
     private void UpdateCaptureExclusionAffinity()
@@ -475,7 +562,8 @@ public partial class OverlayWindow : Window
 
     private void UpdateCursor()
     {
-        if (!_state.IsOverlayInteractive)
+        bool captureInput = _state.IsDrawMode || _state.BackdropMode != CanvasBackdropMode.Transparent;
+        if (!captureInput)
         {
             Cursor = Cursors.Arrow;
             return;
@@ -621,7 +709,7 @@ public partial class OverlayWindow : Window
                 ApplyStateTextFormattingTo(text);
                 break;
             case MarkStampItem mark:
-                mark.FillColor = _state.SecondaryColor;
+                mark.FillColor = (mark.IsVectorMark && _state.IsNoFill) ? SKColors.Empty : _state.SecondaryColor;
                 mark.VisualStyle = _state.StampVisualStyle;
                 mark.RotationDegrees = _state.StampDefaultTiltDegrees;
                 if (mark.IsVectorMark)
@@ -1211,7 +1299,7 @@ public partial class OverlayWindow : Window
                     var afterItems = new List<CanvasItem>(layer.Items);
                     layer.Undo.PushExecuted(new ReplaceLayerItemsCommand(layer, _eraseBeforeItems, afterItems));
                     _layerManager.SyncStateFromActiveLayer();
-                    SyncRemovedLobbyStrokes();
+                    SyncLobbyStrokesForActiveLayer();
                 }
                 _eraseBeforeItems = null;
                 _eraseModified = false;
@@ -1258,6 +1346,7 @@ public partial class OverlayWindow : Window
             case ToolType.BlurRedact:
                 if (_activePreviewItem is BlurRedactItem redact)
                 {
+                    _activePreviewItem = null;
                     bool valid = false;
                     if (redact.IsFreehandPath)
                     {
@@ -1291,11 +1380,9 @@ public partial class OverlayWindow : Window
             case ToolType.StarPin:
                 if (_activePreviewItem is MarkStampItem mark)
                 {
-                    if (!mark.IsVectorMark && !mark.IsTextStamp && mark.Kind == MarkKind.StepStamp && _state.CounterAutoIncrement)
-                        _layerManager.ConsumeNextStepNumber();
-
-                    layer.Undo.ExecuteAndPush(new AddItemCommand(layer, mark));
-                    _layerManager.SyncStateFromActiveLayer();
+                    bool consume = !mark.IsVectorMark && !mark.IsTextStamp && mark.Kind == MarkKind.StepStamp && _state.CounterAutoIncrement;
+                    _layerManager.PeekAndAdvanceStepNumber(out int stepBefore, out int stepAfter);
+                    _layerManager.AddStampItemUndoable(layer, mark, consume, stepBefore, stepAfter);
                 }
                 _activePreviewItem = null;
                 break;
@@ -1369,8 +1456,9 @@ public partial class OverlayWindow : Window
         bool ctrl = Keyboard.IsKeyDown(Key.LeftCtrl) || Keyboard.IsKeyDown(Key.RightCtrl);
         if (ctrl && _state.IsDrawMode)
         {
+            var profile = _state.ActiveProfile;
             float step = _state.StrokeWidth >= 16f ? 3f : (_state.StrokeWidth >= 6f ? 1.5f : 0.5f);
-            _state.StrokeWidth = Math.Clamp(_state.StrokeWidth + (e.Delta > 0 ? step : -step), 1f, 60f);
+            _state.StrokeWidth = Math.Clamp(_state.StrokeWidth + (e.Delta > 0 ? step : -step), profile.MinSize, profile.MaxSize);
             ShowToast($"{_state.StrokeWidth:0.#} px", 0.8);
             e.Handled = true;
         }
@@ -1395,7 +1483,7 @@ public partial class OverlayWindow : Window
         if (ctrl && !shift && !alt && e.Key == Key.Z)
         {
             _layerManager.Undo();
-            SyncRemovedLobbyStrokes();
+            SyncLobbyStrokesForActiveLayer();
             e.Handled = true;
             return;
         }
@@ -1403,6 +1491,7 @@ public partial class OverlayWindow : Window
         if (ctrl && !shift && !alt && e.Key == Key.Y)
         {
             _layerManager.Redo();
+            SyncLobbyStrokesForActiveLayer();
             e.Handled = true;
             return;
         }
@@ -1460,19 +1549,22 @@ public partial class OverlayWindow : Window
             return;
         }
 
-        if (_state.ActiveTool == ToolType.Eyedropper)
+        if (_screenshotSelectionRect.HasValue)
         {
+            CancelActivePointerGesture();
             _state.ActiveTool = _state.PreviousToolBeforeUtility;
             return;
         }
 
-        if (_screenshotSelectionRect.HasValue)
+        if (_isPointerDown)
         {
-            _screenshotSelectionRect = null;
-            _isPointerDown = false;
-            if (IsMouseCaptured) ReleaseMouseCapture();
+            CancelActivePointerGesture();
+            return;
+        }
+
+        if (_state.ActiveTool == ToolType.Eyedropper)
+        {
             _state.ActiveTool = _state.PreviousToolBeforeUtility;
-            SkiaCanvas.InvalidateVisual();
             return;
         }
 
@@ -1644,18 +1736,15 @@ public partial class OverlayWindow : Window
         _rawStrokeHistory.Add(filtered);
 
         int steps = dist > 5.0f ? Math.Clamp((int)MathF.Ceiling(dist / 3.0f), 2, 10) : 1;
-        if (steps > 1 && _rawStrokeHistory.Count >= 4)
+        if (steps > 1 && _rawStrokeHistory.Count >= 3)
         {
             int n = _rawStrokeHistory.Count;
-            var p0 = _rawStrokeHistory[n - 4];
-            var p1 = _rawStrokeHistory[n - 3];
-            var p2 = _rawStrokeHistory[n - 2];
-            var p3 = _rawStrokeHistory[n - 1];
+            var beforePrev = _rawStrokeHistory[n - 3];
 
             for (int s = 1; s <= steps; s++)
             {
                 float frac = (float)s / steps;
-                var interp = CatmullRomResampler.Evaluate(p0, p1, p2, p3, frac);
+                var interp = CatmullRomResampler.EvaluateLiveSegment(beforePrev, _lastFilteredPoint, filtered, frac);
                 float r = prevRadius + (_smoothedPenRadius - prevRadius) * frac;
                 stroke.Samples.Add(new StrokeSample(interp.X, interp.Y, r));
             }
@@ -1870,7 +1959,7 @@ public partial class OverlayWindow : Window
         {
             Kind = legacyKind,
             Color = _state.PrimaryColor,
-            FillColor = _state.SecondaryColor,
+            FillColor = _state.IsNoFill ? SKColors.Empty : _state.SecondaryColor,
             Opacity = _state.EffectiveAlpha,
             StrokeWidth = _state.StrokeWidth,
             Center = pt,
@@ -1932,6 +2021,14 @@ public partial class OverlayWindow : Window
         }
     }
 
+    private void FlushCanvasToCompositorForCapture()
+    {
+        SkiaCanvas.InvalidateVisual();
+        SkiaCanvas.UpdateLayout();
+        Dispatcher.Invoke(static () => { }, DispatcherPriority.Render);
+        _ = NativeMethods.DwmFlush();
+    }
+
     private void PopulateBlurRedactBitmap(BlurRedactItem redact)
     {
         if (redact.Mode == RedactMode.SolidBar)
@@ -1954,16 +2051,13 @@ public partial class OverlayWindow : Window
             int pw = Math.Max(4, (int)Math.Round(brPhys.X - tlPhys.X));
             int ph = Math.Max(4, (int)Math.Round(brPhys.Y - tlPhys.Y));
 
-            uint desiredBefore = ComputeDesiredDisplayAffinity();
-            bool wasExcluded = desiredBefore == NativeMethods.WDA_EXCLUDEFROMCAPTURE;
-            if (!wasExcluded)
-            {
-                _lastDisplayAffinity = NativeMethods.WDA_EXCLUDEFROMCAPTURE;
-                NativeMethods.SetWindowDisplayAffinity(_hwnd, NativeMethods.WDA_EXCLUDEFROMCAPTURE);
-            }
-
+            // Temporarily hide only THIS redact item & active chrome (keeping all other existing redactions
+            // 100% visible to OBS/Zoom/Discord!) and flush DWM before capturing underlying pixels.
+            _temporarilyHiddenForCapture = redact;
+            _suppressChromeForCapture = true;
             try
             {
+                FlushCanvasToCompositorForCapture();
                 var raw = ScreenCaptureService.CaptureDesktopRegion(px, py, pw, ph);
                 if (raw is not null)
                 {
@@ -1978,7 +2072,9 @@ public partial class OverlayWindow : Window
             }
             finally
             {
-                UpdateCaptureExclusionAffinity();
+                _temporarilyHiddenForCapture = null;
+                _suppressChromeForCapture = false;
+                SkiaCanvas.InvalidateVisual();
             }
         }
         catch (Exception ex)
@@ -2087,89 +2183,6 @@ public partial class OverlayWindow : Window
         }
     }
 
-    /// <summary>
-    /// Captures the underlying desktop region synchronously on the UI thread (while WDA_EXCLUDEFROMCAPTURE
-    /// is guaranteed active) and offloads heavy Pixelate/Gaussian blur processing to a background worker
-    /// thread with guarded swap back on the UI thread so deleted/disposed/frozen items are never touched.
-    /// </summary>
-    private void ScheduleLiveRedactRefresh(BlurRedactItem redact)
-    {
-        if (PresentationSource.FromVisual(this) is null || _hwnd == IntPtr.Zero)
-            return;
-
-        if (redact.IsDisposed || !redact.IsLiveCapture || redact.Mode == RedactMode.SolidBar)
-            return;
-
-        if (!_liveRedactInFlight.Add(redact.Id))
-            return;
-
-        SKBitmap? raw = null;
-        try
-        {
-            var r = redact.Rect.Standardized;
-            var tlPhys = PointToScreen(new Point(r.Left, r.Top));
-            var brPhys = PointToScreen(new Point(r.Right, r.Bottom));
-            int px = (int)Math.Round(tlPhys.X);
-            int py = (int)Math.Round(tlPhys.Y);
-            int pw = Math.Max(4, (int)Math.Round(brPhys.X - tlPhys.X));
-            int ph = Math.Max(4, (int)Math.Round(brPhys.Y - tlPhys.Y));
-
-            // Capture on the UI thread while WDA_EXCLUDEFROMCAPTURE is guaranteed active
-            raw = ScreenCaptureService.CaptureDesktopRegion(px, py, pw, ph);
-            if (raw is null)
-            {
-                _liveRedactInFlight.Remove(redact.Id);
-                return;
-            }
-
-            var mode = redact.Mode;
-            var freehandEffect = redact.FreehandEffect;
-            float strength = redact.Strength;
-            var capturedRaw = raw;
-            raw = null; // Ownership transferred to background task
-
-            _ = Task.Run(() =>
-            {
-                SKBitmap? processed = null;
-                try
-                {
-                    processed = ScreenCaptureService.CreateProcessedRedactBitmap(capturedRaw, mode, freehandEffect, strength);
-                }
-                catch
-                {
-                    processed?.Dispose();
-                    processed = null;
-                }
-
-                Dispatcher.BeginInvoke(() =>
-                {
-                    _liveRedactInFlight.Remove(redact.Id);
-                    if (!IsLoaded ||
-                        redact.IsDisposed ||
-                        !redact.IsLiveCapture ||
-                        redact.Mode == RedactMode.SolidBar ||
-                        !IsItemInAnyLayer(redact) ||
-                        processed is null)
-                    {
-                        capturedRaw.Dispose();
-                        processed?.Dispose();
-                        return;
-                    }
-
-                    redact.RawCaptureBitmap = capturedRaw;
-                    redact.RedactedBitmap = processed;
-                    SkiaCanvas.InvalidateVisual();
-                });
-            });
-        }
-        catch (Exception ex)
-        {
-            raw?.Dispose();
-            _liveRedactInFlight.Remove(redact.Id);
-            CrashLogger.LogException("ScheduleLiveRedactRefresh", ex);
-        }
-    }
-
     private void CaptureAnnotatedRegionToClipboard(SKRect logicalRect)
     {
         if (PresentationSource.FromVisual(this) is null || _hwnd == IntPtr.Zero)
@@ -2187,47 +2200,48 @@ public partial class OverlayWindow : Window
             float dpiX = pw / Math.Max(1f, r.Width);
             float dpiY = ph / Math.Max(1f, r.Height);
 
-            uint desiredBefore = ComputeDesiredDisplayAffinity();
-            bool wasExcluded = desiredBefore == NativeMethods.WDA_EXCLUDEFROMCAPTURE;
-            if (!wasExcluded)
-            {
-                _lastDisplayAffinity = NativeMethods.WDA_EXCLUDEFROMCAPTURE;
-                NativeMethods.SetWindowDisplayAffinity(_hwnd, NativeMethods.WDA_EXCLUDEFROMCAPTURE);
-            }
-
             SKBitmap? bgCapture = null;
-            try
+            if (_state.BackdropMode == CanvasBackdropMode.Transparent)
             {
-                if (_state.BackdropMode == CanvasBackdropMode.Transparent)
+                // Suppress marquee & gizmo chrome and flush DWM so BitBlt captures desktop + visible annotations
+                // in a single pass with zero double-compositing and zero WDA_EXCLUDEFROMCAPTURE leak!
+                _suppressChromeForCapture = true;
+                try
+                {
+                    FlushCanvasToCompositorForCapture();
                     bgCapture = ScreenCaptureService.CaptureDesktopRegion(px, py, pw, ph);
-            }
-            finally
-            {
-                UpdateCaptureExclusionAffinity();
+                }
+                finally
+                {
+                    _suppressChromeForCapture = false;
+                    SkiaCanvas.InvalidateVisual();
+                }
             }
 
             using var composite = new SKBitmap(new SKImageInfo(pw, ph, SKColorType.Bgra8888, SKAlphaType.Opaque));
             using (var c = new SKCanvas(composite))
             {
+                c.Clear(new SKColor(0x11, 0x12, 0x15));
                 if (_state.BackdropMode == CanvasBackdropMode.Whiteboard)
                     c.Clear(new SKColor(0xF8, 0xF9, 0xFA));
                 else if (_state.BackdropMode == CanvasBackdropMode.Blackboard)
                     c.Clear(new SKColor(0x12, 0x13, 0x18));
                 else if (bgCapture is not null)
                     c.DrawBitmap(bgCapture, 0, 0);
-                else
-                    c.Clear(new SKColor(0x11, 0x12, 0x15));
 
-                c.Save();
-                c.Scale(dpiX, dpiY);
-                c.Translate(-r.Left, -r.Top);
-                foreach (var layer in _layerManager.Layers)
+                if (_state.BackdropMode != CanvasBackdropMode.Transparent || bgCapture is null)
                 {
-                    if (!layer.IsVisible) continue;
-                    foreach (var item in layer.Items)
-                        _renderer.DrawItem(c, item);
+                    c.Save();
+                    c.Scale(dpiX, dpiY);
+                    c.Translate(-r.Left, -r.Top);
+                    foreach (var layer in _layerManager.Layers)
+                    {
+                        if (!layer.IsVisible) continue;
+                        foreach (var item in layer.Items)
+                            _renderer.DrawItem(c, item);
+                    }
+                    c.Restore();
                 }
-                c.Restore();
             }
             bgCapture?.Dispose();
 
@@ -2279,6 +2293,7 @@ public partial class OverlayWindow : Window
         _activeHandle = handle;
         _dragBeforeSnapshot = item.CaptureSnapshot();
         _dragOriginalBounds = item.GetBounds();
+        _dragOriginalCenter = item.GetCenter();
         _dragOriginalFlipH = item.FlipHorizontal;
         _dragOriginalFlipV = item.FlipVertical;
         _dragOriginalRotation = item.RotationDegrees;
@@ -2428,17 +2443,33 @@ public partial class OverlayWindow : Window
             return;
         }
 
-        // 5. Line endpoints & curved arrow bend control handle
+        // 5. Line endpoints & curved arrow bend control handle (pinned against world-space pivot drift)
         if (_selectedItem is LineShapeItem line &&
             _activeHandle is SelectionHandle.LineStart or SelectionHandle.LineEnd or SelectionHandle.LineControl)
         {
-            var localPt = line.WorldToLocal(pt, includeFlip: true);
+            if (_dragBeforeSnapshot is not null)
+                line.RestoreSnapshot(_dragBeforeSnapshot);
+
+            var anchoredWorld = _activeHandle == SelectionHandle.LineStart
+                ? line.LocalToWorld(line.End, includeFlip: true)
+                : line.LocalToWorld(line.Start, includeFlip: true);
+
+            var localPt = line.WorldToLocalAboutCenter(pt, _dragOriginalCenter, includeFlip: true);
             if (_activeHandle == SelectionHandle.LineStart)
                 line.Start = shiftHeld ? SnapTo15Degrees(line.End, localPt) : localPt;
             else if (_activeHandle == SelectionHandle.LineEnd)
                 line.End = shiftHeld ? SnapTo15Degrees(line.Start, localPt) : localPt;
             else if (_activeHandle == SelectionHandle.LineControl)
                 line.ControlPoint = localPt;
+
+            var currentAnchoredWorld = _activeHandle == SelectionHandle.LineStart
+                ? line.LocalToWorld(line.End, includeFlip: true)
+                : line.LocalToWorld(line.Start, includeFlip: true);
+
+            float driftX = anchoredWorld.X - currentAnchoredWorld.X;
+            float driftY = anchoredWorld.Y - currentAnchoredWorld.Y;
+            if (MathF.Abs(driftX) > 1e-4f || MathF.Abs(driftY) > 1e-4f)
+                line.Translate(driftX, driftY);
             return;
         }
 
@@ -2446,7 +2477,7 @@ public partial class OverlayWindow : Window
         if (_dragBeforeSnapshot is not null)
             _selectedItem.RestoreSnapshot(_dragBeforeSnapshot);
 
-        var localCursor = _selectedItem.WorldToLocal(pt, includeFlip: false);
+        var localCursor = _selectedItem.WorldToLocalAboutCenter(pt, _dragOriginalCenter, includeFlip: false);
         var res = TransformMath.ComputeCrossoverResize(
             _dragOriginalBounds,
             _dragOriginalFlipH,
@@ -2461,8 +2492,13 @@ public partial class OverlayWindow : Window
         _selectedItem.ResizeToBounds(_dragOriginalBounds, res.TargetLocalBounds);
         _selectedItem.FlipHorizontal = res.NewFlipHorizontal;
         _selectedItem.FlipVertical = res.NewFlipVertical;
-        if (res.WorldCenterCorrection.X != 0f || res.WorldCenterCorrection.Y != 0f)
-            _selectedItem.Translate(res.WorldCenterCorrection.X, res.WorldCenterCorrection.Y);
+
+        var actualCorrection = TransformMath.ComputeWorldCenterCorrection(
+            _dragOriginalBounds,
+            _selectedItem.GetBounds(),
+            _dragOriginalRotation);
+        if (actualCorrection.X != 0f || actualCorrection.Y != 0f)
+            _selectedItem.Translate(actualCorrection.X, actualCorrection.Y);
     }
 
     private void FinishSelectDrag()
@@ -2682,9 +2718,14 @@ public partial class OverlayWindow : Window
     {
         CommitInlineTextEditor();
 
+        double clampedX = Math.Clamp(position.X, 6.0, Math.Max(6.0, ActualWidth - 170.0));
+        double clampedY = Math.Clamp(position.Y, 6.0, Math.Max(6.0, ActualHeight - 64.0));
+
         _editingExistingText = existingItem;
         _editingTextBeforeSnapshot = existingItem?.CaptureSnapshot();
-        _editingTextPosition = position;
+        _editingTextContext = _layerManager.ActiveContext;
+        _editingTextLayer = _layerManager.ActiveLayer;
+        _editingTextPosition = existingItem is not null ? position : new SKPoint((float)clampedX, (float)clampedY);
 
         if (existingItem is not null)
             SyncStateFromTextItem(existingItem);
@@ -2717,8 +2758,8 @@ public partial class OverlayWindow : Window
 
         var border = new Border { Child = textBox };
 
-        Canvas.SetLeft(border, position.X);
-        Canvas.SetTop(border, position.Y);
+        Canvas.SetLeft(border, clampedX);
+        Canvas.SetTop(border, clampedY);
         EditorLayer.Children.Add(border);
 
         _textEditorBorder = border;
@@ -2758,7 +2799,14 @@ public partial class OverlayWindow : Window
         byte bgAlpha = (byte)Math.Clamp((int)(_state.TextBackgroundOpacity * _state.EffectiveAlpha), 0, 255);
         var fgBrush = MakeFrozenBrush(wpfColor);
 
-        _textEditorBox.FontFamily = new FontFamily(_state.TextFontFamily);
+        try
+        {
+            _textEditorBox.FontFamily = new FontFamily(string.IsNullOrWhiteSpace(_state.TextFontFamily) ? "Segoe UI" : _state.TextFontFamily);
+        }
+        catch
+        {
+            _textEditorBox.FontFamily = new FontFamily("Segoe UI");
+        }
         _textEditorBox.FontSize = _state.TextFontSize;
         _textEditorBox.FontWeight = _state.TextBold ? FontWeights.Bold : FontWeights.Normal;
         _textEditorBox.FontStyle = _state.TextItalic ? FontStyles.Italic : FontStyles.Normal;
@@ -2855,7 +2903,8 @@ public partial class OverlayWindow : Window
             _textEditorBorder = null;
             _textEditorBox = null;
 
-            var layer = _layerManager.ActiveLayer;
+            var targetCtx = _editingTextContext ?? _layerManager.ActiveContext;
+            var layer = _editingTextLayer ?? targetCtx.ActiveLayer;
 
             if (_editingExistingText is not null)
             {
@@ -2863,8 +2912,9 @@ public partial class OverlayWindow : Window
                 {
                     if (_editingTextBeforeSnapshot is not null)
                         _editingExistingText.RestoreSnapshot(_editingTextBeforeSnapshot);
-                    layer.Undo.ExecuteAndPush(new RemoveItemCommand(layer, _editingExistingText));
-                    ClearSelection();
+                    targetCtx.Undo.ExecuteAndPush(new RemoveItemCommand(layer, _editingExistingText));
+                    if (ReferenceEquals(_selectedItem, _editingExistingText))
+                        ClearSelection();
                 }
                 else
                 {
@@ -2873,7 +2923,7 @@ public partial class OverlayWindow : Window
                     if (_editingTextBeforeSnapshot is not null)
                     {
                         var after = _editingExistingText.CaptureSnapshot();
-                        layer.Undo.PushExecuted(new ModifyItemCommand(_editingExistingText, _editingTextBeforeSnapshot, after));
+                        targetCtx.Undo.PushExecuted(new ModifyItemCommand(_editingExistingText, _editingTextBeforeSnapshot, after));
                     }
                 }
             }
@@ -2889,11 +2939,13 @@ public partial class OverlayWindow : Window
                     Text = value
                 };
                 ApplyStateTextFormattingTo(item);
-                layer.Undo.ExecuteAndPush(new AddItemCommand(layer, item));
+                targetCtx.Undo.ExecuteAndPush(new AddItemCommand(layer, item));
             }
 
             _editingExistingText = null;
             _editingTextBeforeSnapshot = null;
+            _editingTextContext = null;
+            _editingTextLayer = null;
             _layerManager.SyncStateFromActiveLayer();
             SkiaCanvas.InvalidateVisual();
         }
@@ -2917,6 +2969,8 @@ public partial class OverlayWindow : Window
 
         _editingExistingText = null;
         _editingTextBeforeSnapshot = null;
+        _editingTextContext = null;
+        _editingTextLayer = null;
         SkiaCanvas.InvalidateVisual();
     }
 
@@ -2945,8 +2999,13 @@ public partial class OverlayWindow : Window
                                 _snappedItem is null &&
                                 !_holdSnapAttemptedForCurrentStroke &&
                                 _activePreviewItem is FreehandStrokeItem;
-        bool hasLiveRedact = HasActiveLiveRedactItems();
-        bool needsLoop = _laserSamples.Count > 0 || _state.IsZoomActive || toastActive || trackingHoldSnap || hasLiveRedact;
+        bool hasFreshCursors = HasFreshRemoteLobbyCursors();
+        bool needsLoop = _laserSamples.Count > 0 ||
+                         _state.IsZoomActive ||
+                         _state.IsSpotlightActive ||
+                         toastActive ||
+                         trackingHoldSnap ||
+                         hasFreshCursors;
 
         if (needsLoop && !_isAnimationLoopRunning)
         {
@@ -2991,29 +3050,18 @@ public partial class OverlayWindow : Window
             needsRedraw = true;
         }
 
-        if (_state.IsZoomActive)
+        if (_state.IsZoomActive || _state.IsSpotlightActive)
         {
+            var prevCursor = _cursorLogical;
             SyncCursorFromSystem();
-            needsRedraw = true;
+            if (_state.IsZoomActive || HitTestService.Distance(prevCursor, _cursorLogical) >= 0.5f)
+                needsRedraw = true;
         }
 
-        if (now - _lastLiveRedactTime >= 0.085 && HasActiveLiveRedactItems())
+        if (now - _lastLobbyCursorCheckTime >= 1.0 && _lobbySync is { IsConnected: true, RemoteCursors.Count: > 0 })
         {
-            _lastLiveRedactTime = now;
-            foreach (var layer in _layerManager.Layers)
-            {
-                if (!layer.IsVisible)
-                    continue;
-                foreach (var item in layer.Items)
-                {
-                    if (item is BlurRedactItem liveRedact &&
-                        liveRedact.IsLiveCapture &&
-                        liveRedact.Mode != RedactMode.SolidBar)
-                    {
-                        ScheduleLiveRedactRefresh(liveRedact);
-                    }
-                }
-            }
+            _lastLobbyCursorCheckTime = now;
+            needsRedraw = true;
         }
 
         if (_isPointerDown &&
@@ -3112,9 +3160,11 @@ public partial class OverlayWindow : Window
                 toastAlpha = (float)Math.Clamp(rem / 0.4, 0.0, 1.0);
             }
 
-            bool eyedropperActive = _state.IsDrawMode && _state.ActiveTool == ToolType.Eyedropper;
-            bool areaEraserActive = _state.IsDrawMode && _state.ActiveTool == ToolType.AreaEraser;
-            bool isActivelyRotating = _isPointerDown &&
+            bool hideChrome = _suppressChromeForCapture || _state.IsDrawingsHidden || !_state.IsDrawMode;
+            bool eyedropperActive = !hideChrome && _state.IsDrawMode && _state.ActiveTool == ToolType.Eyedropper;
+            bool areaEraserActive = !hideChrome && _state.IsDrawMode && _state.ActiveTool == ToolType.AreaEraser;
+            bool isActivelyRotating = !hideChrome &&
+                                      _isPointerDown &&
                                       _state.ActiveTool == ToolType.Select &&
                                       (_activeHandle is SelectionHandle.Rotate or SelectionHandle.GizmoRotateRing ||
                                        (_activeHandle == SelectionHandle.Body && _transformMode == TransformMode.Rotate));
@@ -3122,9 +3172,31 @@ public partial class OverlayWindow : Window
             canvas.Save();
             canvas.Scale(scaleX, scaleY);
 
-            IReadOnlyList<LayerData> visibleLayers = _state.IsDrawingsHidden
-                ? Array.Empty<LayerData>()
-                : _layerManager.Layers;
+            IReadOnlyList<LayerData> visibleLayers;
+            if (_state.IsDrawingsHidden)
+            {
+                visibleLayers = Array.Empty<LayerData>();
+            }
+            else if (_temporarilyHiddenForCapture is not null)
+            {
+                var filteredLayers = new List<LayerData>(_layerManager.Layers.Count);
+                foreach (var srcLayer in _layerManager.Layers)
+                {
+                    if (!srcLayer.IsVisible) continue;
+                    var cloneLayer = new LayerData(srcLayer.Name, srcLayer.Undo) { IsVisible = true };
+                    foreach (var it in srcLayer.Items)
+                    {
+                        if (!ReferenceEquals(it, _temporarilyHiddenForCapture))
+                            cloneLayer.Items.Add(it);
+                    }
+                    filteredLayers.Add(cloneLayer);
+                }
+                visibleLayers = filteredLayers;
+            }
+            else
+            {
+                visibleLayers = _layerManager.Layers;
+            }
 
             _renderer.RenderScene(
                 canvas,
@@ -3132,26 +3204,26 @@ public partial class OverlayWindow : Window
                 (float)SkiaCanvas.ActualHeight,
                 _state.BackdropMode,
                 visibleLayers,
-                _state.IsDrawingsHidden ? null : _activePreviewItem,
-                _selectedItem,
-                _hoveredEraseItem,
+                hideChrome ? null : _activePreviewItem,
+                hideChrome ? null : _selectedItem,
+                hideChrome ? null : _hoveredEraseItem,
                 areaEraserActive,
                 _state.AreaEraserProfile.Size,
-                _laserSamples,
+                _suppressChromeForCapture ? Array.Empty<LaserSample>() : _laserSamples,
                 now,
-                _state.IsSpotlightActive,
+                !_suppressChromeForCapture && _state.IsSpotlightActive,
                 _cursorLogical,
                 _state.SpotlightRadius,
-                _state.IsZoomActive,
+                !_suppressChromeForCapture && _state.IsZoomActive,
                 _zoomCaptureBitmap,
                 _state.ZoomFactor,
                 eyedropperActive,
                 _eyedropperBitmap,
                 _eyedropperColor,
-                _screenshotSelectionRect,
-                _toastMessage,
-                toastAlpha,
-                _holdSnapProgress,
+                _suppressChromeForCapture ? null : _screenshotSelectionRect,
+                _suppressChromeForCapture ? null : _toastMessage,
+                _suppressChromeForCapture ? 0f : toastAlpha,
+                hideChrome ? 0f : _holdSnapProgress,
                 _transformMode,
                 isActivelyRotating,
                 _cursorLogical);

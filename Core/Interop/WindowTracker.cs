@@ -110,16 +110,39 @@ public sealed class WindowTracker : IDisposable
         }
     }
 
+    private static readonly HashSet<string> IgnoredShellClasses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "NotifyIconOverflowWindow",
+        "TopLevelWindowForOverflowXamlIsland",
+        "XamlExplorerHostIslandWindow",
+        "MultitaskingViewFrame",
+        "TaskListThumbnailWnd",
+        "ForegroundStaging",
+        "Progman",
+        "WorkerW",
+        "DV2ControlHost"
+    };
+
     private bool IsValidExternalWindow(IntPtr hwnd)
     {
         if (hwnd == IntPtr.Zero || _ignoredHandles.Contains(hwnd))
             return false;
 
-        if (!NativeMethods.IsWindow(hwnd))
+        if (!NativeMethods.IsWindow(hwnd) || !NativeMethods.IsWindowVisible(hwnd))
             return false;
 
         _ = NativeMethods.GetWindowThreadProcessId(hwnd, out uint pid);
         if (pid == 0 || pid == _ownProcessId)
+            return false;
+
+        long exStyle = NativeMethods.GetWindowLongPtr(hwnd, NativeMethods.GWL_EXSTYLE).ToInt64();
+        if ((exStyle & (NativeMethods.WS_EX_TOOLWINDOW | NativeMethods.WS_EX_NOACTIVATE)) != 0)
+            return false;
+
+        string cls = NativeMethods.GetWindowClassName(hwnd);
+        if (!string.IsNullOrEmpty(cls) && IgnoredShellClasses.Contains(cls))
             return false;
 
         return true;

@@ -9,7 +9,9 @@ public readonly record struct CrossoverResizeResult(
     SKRect TargetLocalBounds,
     bool NewFlipHorizontal,
     bool NewFlipVertical,
-    SKPoint WorldCenterCorrection);
+    SKPoint WorldCenterCorrection,
+    bool CrossedX = false,
+    bool CrossedY = false);
 
 /// <summary>
 /// Pure 4-quadrant drag-to-create and crossover-capable resize math (preserving opposite anchor in rotated world space).
@@ -48,6 +50,26 @@ public static class TransformMath
     }
 
     /// <summary>
+    /// Computes the world-space pivot translation needed so a rotated item whose local bounds
+    /// moved from <paramref name="origBounds"/> to <paramref name="actualLocalBounds"/> keeps its
+    /// anchored corner/edge pinned at the exact same world coordinate.
+    /// </summary>
+    public static SKPoint ComputeWorldCenterCorrection(SKRect origBounds, SKRect actualLocalBounds, double origRotationDegrees)
+    {
+        if (Math.Abs(origRotationDegrees) < 1e-4)
+            return SKPoint.Empty;
+
+        float dcx = actualLocalBounds.MidX - origBounds.MidX;
+        float dcy = actualLocalBounds.MidY - origBounds.MidY;
+        double rad = origRotationDegrees * Math.PI / 180.0;
+        float cos = (float)Math.Cos(rad);
+        float sin = (float)Math.Sin(rad);
+        float worldDcx = dcx * cos - dcy * sin;
+        float worldDcy = dcx * sin + dcy * cos;
+        return new SKPoint(worldDcx - dcx, worldDcy - dcy);
+    }
+
+    /// <summary>
     /// Computes crossover-safe resize bounds in unrotated local coordinates.
     /// Dragging any edge/corner or Godot X/Y scale gizmo handle past the opposite anchor smoothly flips
     /// the item onto the opposite side without getting clamped or drifting when rotated.
@@ -75,33 +97,41 @@ public static class TransformMath
         bool crossedX = false;
         bool crossedY = false;
 
-        // Godot Scale Mode X/Y axis gizmo handles (relative to grab offset so clicking never jumps)
+        // Godot Scale Mode X/Y axis gizmo handles (measured from the true active pivot so clicking never jumps or teleports)
         if (handle == SelectionHandle.GizmoScaleX)
         {
-            float startOffset = MathF.Max(12f, dragStartLocal.X - origCenter.X);
-            float curOffset = localCursor.X - origCenter.X;
-            float ratio = curOffset / startOffset;
-            crossedX = ratio < 0f;
-            float newW = MathF.Max(MinVisualExtent, origW * MathF.Abs(ratio));
-
             if (altHeld)
             {
+                float startOffset = MathF.Max(4f, MathF.Abs(dragStartLocal.X - origCenter.X));
+                float curOffset = localCursor.X - origCenter.X;
+                float ratio = curOffset / startOffset;
+                crossedX = ratio < 0f;
+                float newW = MathF.Max(MinVisualExtent, origW * MathF.Abs(ratio));
                 left = origCenter.X - newW * 0.5f;
                 right = origCenter.X + newW * 0.5f;
             }
-            else if (crossedX)
-            {
-                left = origBounds.Left - newW;
-                right = origBounds.Left;
-            }
             else
             {
-                left = origBounds.Left;
-                right = origBounds.Left + newW;
+                float startOffset = MathF.Max(8f, dragStartLocal.X - origBounds.Left);
+                float curOffset = localCursor.X - origBounds.Left;
+                float ratio = curOffset / startOffset;
+                crossedX = ratio < 0f;
+                float newW = MathF.Max(MinVisualExtent, origW * MathF.Abs(ratio));
+                if (crossedX)
+                {
+                    left = origBounds.Left - newW;
+                    right = origBounds.Left;
+                }
+                else
+                {
+                    left = origBounds.Left;
+                    right = origBounds.Left + newW;
+                }
             }
 
             if (shiftHeld)
             {
+                float newW = right - left;
                 float newH = MathF.Max(MinVisualExtent, origH * (newW / origW));
                 top = origCenter.Y - newH * 0.5f;
                 bottom = origCenter.Y + newH * 0.5f;
@@ -112,30 +142,38 @@ public static class TransformMath
 
         if (handle == SelectionHandle.GizmoScaleY)
         {
-            float startOffset = MathF.Max(12f, origCenter.Y - dragStartLocal.Y);
-            float curOffset = origCenter.Y - localCursor.Y;
-            float ratio = curOffset / startOffset;
-            crossedY = ratio < 0f;
-            float newH = MathF.Max(MinVisualExtent, origH * MathF.Abs(ratio));
-
             if (altHeld)
             {
+                float startOffset = MathF.Max(4f, MathF.Abs(origCenter.Y - dragStartLocal.Y));
+                float curOffset = origCenter.Y - localCursor.Y;
+                float ratio = curOffset / startOffset;
+                crossedY = ratio < 0f;
+                float newH = MathF.Max(MinVisualExtent, origH * MathF.Abs(ratio));
                 top = origCenter.Y - newH * 0.5f;
                 bottom = origCenter.Y + newH * 0.5f;
             }
-            else if (crossedY)
-            {
-                top = origBounds.Bottom;
-                bottom = origBounds.Bottom + newH;
-            }
             else
             {
-                top = origBounds.Bottom - newH;
-                bottom = origBounds.Bottom;
+                float startOffset = MathF.Max(8f, origBounds.Bottom - dragStartLocal.Y);
+                float curOffset = origBounds.Bottom - localCursor.Y;
+                float ratio = curOffset / startOffset;
+                crossedY = ratio < 0f;
+                float newH = MathF.Max(MinVisualExtent, origH * MathF.Abs(ratio));
+                if (crossedY)
+                {
+                    top = origBounds.Bottom;
+                    bottom = origBounds.Bottom + newH;
+                }
+                else
+                {
+                    top = origBounds.Bottom - newH;
+                    bottom = origBounds.Bottom;
+                }
             }
 
             if (shiftHeld)
             {
+                float newH = bottom - top;
                 float newW = MathF.Max(MinVisualExtent, origW * (newH / origH));
                 left = origCenter.X - newW * 0.5f;
                 right = origCenter.X + newW * 0.5f;
@@ -253,20 +291,7 @@ public static class TransformMath
     {
         bool newFlipH = crossedX ? !origFlipH : origFlipH;
         bool newFlipV = crossedY ? !origFlipV : origFlipV;
-
-        SKPoint correction = SKPoint.Empty;
-        if (Math.Abs(origRotationDegrees) >= 1e-4)
-        {
-            float dcx = targetLocal.MidX - origBounds.MidX;
-            float dcy = targetLocal.MidY - origBounds.MidY;
-            double rad = origRotationDegrees * Math.PI / 180.0;
-            float cos = (float)Math.Cos(rad);
-            float sin = (float)Math.Sin(rad);
-            float worldDcx = dcx * cos - dcy * sin;
-            float worldDcy = dcx * sin + dcy * cos;
-            correction = new SKPoint(worldDcx - dcx, worldDcy - dcy);
-        }
-
-        return new CrossoverResizeResult(targetLocal, newFlipH, newFlipV, correction);
+        var correction = ComputeWorldCenterCorrection(origBounds, targetLocal, origRotationDegrees);
+        return new CrossoverResizeResult(targetLocal, newFlipH, newFlipV, correction, crossedX, crossedY);
     }
 }

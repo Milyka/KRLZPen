@@ -10,15 +10,38 @@ namespace KRLZPen.Core.Models;
 /// </summary>
 public sealed class ToolProfile
 {
-    public float Size { get; set; }
-    public float Opacity { get; set; }
-    public float Smoothing { get; set; }
+    private float _size;
+    private float _opacity;
+    private float _smoothing;
 
-    public ToolProfile(float size, float opacity = 1.0f, float smoothing = 0.45f)
+    public float MinSize { get; }
+    public float MaxSize { get; }
+
+    public float Size
     {
-        Size = size;
-        Opacity = opacity;
-        Smoothing = smoothing;
+        get => _size;
+        set => _size = float.IsFinite(value) ? Math.Clamp(value, MinSize, MaxSize) : _size;
+    }
+
+    public float Opacity
+    {
+        get => _opacity;
+        set => _opacity = float.IsFinite(value) ? Math.Clamp(value, 0.10f, 1.0f) : _opacity;
+    }
+
+    public float Smoothing
+    {
+        get => _smoothing;
+        set => _smoothing = float.IsFinite(value) ? Math.Clamp(value, 0f, 1.0f) : _smoothing;
+    }
+
+    public ToolProfile(float size, float opacity = 1.0f, float smoothing = 0.45f, float minSize = 1.0f, float maxSize = 60.0f)
+    {
+        MinSize = minSize;
+        MaxSize = maxSize;
+        _size = Math.Clamp(size, minSize, maxSize);
+        _opacity = Math.Clamp(opacity, 0.10f, 1.0f);
+        _smoothing = Math.Clamp(smoothing, 0f, 1.0f);
     }
 }
 
@@ -47,7 +70,8 @@ public sealed class AppState : INotifyPropertyChanged
     public ToolProfile RibbonPencilProfile { get; } = new(size: 4.0f, opacity: 1.0f, smoothing: 0.55f);
     public ToolProfile PaintBrushProfile { get; } = new(size: 12.0f, opacity: 0.90f, smoothing: 0.55f);
     public ToolProfile ShapeProfile { get; } = new(size: 3.0f, opacity: 1.0f, smoothing: 0.0f);
-    public ToolProfile AreaEraserProfile { get; } = new(size: 20.0f, opacity: 1.0f, smoothing: 0.0f);
+    public ToolProfile AreaEraserProfile { get; } = new(size: 28.0f, opacity: 1.0f, smoothing: 0.0f, minSize: 6.0f, maxSize: 120.0f);
+    public ToolProfile UtilityProfile { get; } = new(size: 3.0f, opacity: 1.0f, smoothing: 0.0f);
 
     // Pencil-specific dedicated parameters
     private bool _standardPencilPixelSnap = true;
@@ -203,8 +227,11 @@ public sealed class AppState : INotifyPropertyChanged
                 _ => PaintBrushProfile
             };
         }
-        return ShapeProfile;
+        return UtilityProfile;
     }
+
+    private static float SafeClamp(float value, float min, float max, float fallback) =>
+        float.IsFinite(value) ? Math.Clamp(value, min, max) : fallback;
 
     public bool IsDrawMode
     {
@@ -269,37 +296,37 @@ public sealed class AppState : INotifyPropertyChanged
     public BrushKind LastPencilKind
     {
         get => _lastPencilKind;
-        set => SetField(ref _lastPencilKind, value.IsPencil() ? value : BrushKind.StandardPencil);
+        set => SetField(ref _lastPencilKind, Enum.IsDefined(value) && value.IsPencil() ? value : BrushKind.StandardPencil);
     }
 
     public BrushKind LastPaintBrushKind
     {
         get => _lastPaintBrushKind;
-        set => SetField(ref _lastPaintBrushKind, !value.IsPencil() ? value : BrushKind.CalligraphyBrush);
+        set => SetField(ref _lastPaintBrushKind, Enum.IsDefined(value) && !value.IsPencil() ? value : BrushKind.CalligraphyBrush);
     }
 
     public ToolType LastEraserTool
     {
         get => _lastEraserTool;
-        set => SetField(ref _lastEraserTool, value);
+        set => SetField(ref _lastEraserTool, Enum.IsDefined(value) && value.IsEraserTool() ? value : ToolType.ObjectEraser);
     }
 
     public ToolType LastShapeTool
     {
         get => _lastShapeTool;
-        set => SetField(ref _lastShapeTool, value);
+        set => SetField(ref _lastShapeTool, Enum.IsDefined(value) && value.IsShapeTool() ? value : ToolType.Arrow);
     }
 
     public ToolType LastMarkTool
     {
         get => _lastMarkTool;
-        set => SetField(ref _lastMarkTool, value);
+        set => SetField(ref _lastMarkTool, Enum.IsDefined(value) && value.IsMarkTool() ? value : ToolType.Stamp);
     }
 
     public ToolType LastPresentationTool
     {
         get => _lastPresentationTool;
-        set => SetField(ref _lastPresentationTool, value);
+        set => SetField(ref _lastPresentationTool, Enum.IsDefined(value) && value.IsPresentationTool() ? value : ToolType.Laser);
     }
 
     public ShapeCategory ActiveShapeCategory
@@ -314,10 +341,11 @@ public sealed class AppState : INotifyPropertyChanged
         get => ActiveProfile.Size;
         set
         {
-            float clamped = Math.Clamp(value, 1.0f, 60.0f);
-            if (Math.Abs(ActiveProfile.Size - clamped) > 0.01f)
+            var prof = ActiveProfile;
+            float clamped = SafeClamp(value, prof.MinSize, prof.MaxSize, prof.Size);
+            if (Math.Abs(prof.Size - clamped) > 0.01f)
             {
-                ActiveProfile.Size = clamped;
+                prof.Size = clamped;
                 OnPropertyChanged();
                 StateVisualChanged?.Invoke();
             }
@@ -329,10 +357,11 @@ public sealed class AppState : INotifyPropertyChanged
         get => ActiveProfile.Opacity;
         set
         {
-            float clamped = Math.Clamp(value, 0.10f, 1.0f);
-            if (Math.Abs(ActiveProfile.Opacity - clamped) > 0.002f)
+            var prof = ActiveProfile;
+            float clamped = SafeClamp(value, 0.10f, 1.0f, prof.Opacity);
+            if (Math.Abs(prof.Opacity - clamped) > 0.002f)
             {
-                ActiveProfile.Opacity = clamped;
+                prof.Opacity = clamped;
                 OnPropertyChanged();
                 OnPropertyChanged(nameof(EffectiveAlpha));
                 StateVisualChanged?.Invoke();
@@ -347,10 +376,11 @@ public sealed class AppState : INotifyPropertyChanged
         get => ActiveProfile.Smoothing;
         set
         {
-            float clamped = Math.Clamp(value, 0f, 1f);
-            if (Math.Abs(ActiveProfile.Smoothing - clamped) > 0.002f)
+            var prof = ActiveProfile;
+            float clamped = SafeClamp(value, 0f, 1f, prof.Smoothing);
+            if (Math.Abs(prof.Smoothing - clamped) > 0.002f)
             {
-                ActiveProfile.Smoothing = clamped;
+                prof.Smoothing = clamped;
                 OnPropertyChanged();
             }
         }
@@ -380,43 +410,43 @@ public sealed class AppState : INotifyPropertyChanged
     public float SketchGrainIntensity
     {
         get => _sketchGrainIntensity;
-        set => SetField(ref _sketchGrainIntensity, Math.Clamp(value, 0.1f, 1.0f));
+        set => SetField(ref _sketchGrainIntensity, SafeClamp(value, 0.1f, 1.0f, _sketchGrainIntensity));
     }
 
     public float RibbonTaperStrength
     {
         get => _ribbonTaperStrength;
-        set => SetField(ref _ribbonTaperStrength, Math.Clamp(value, 0f, 1f));
+        set => SetField(ref _ribbonTaperStrength, SafeClamp(value, 0f, 1f, _ribbonTaperStrength));
     }
 
     public float RibbonVelocitySensitivity
     {
         get => _ribbonVelocitySensitivity;
-        set => SetField(ref _ribbonVelocitySensitivity, Math.Clamp(value, 0.1f, 1f));
+        set => SetField(ref _ribbonVelocitySensitivity, SafeClamp(value, 0.1f, 1f, _ribbonVelocitySensitivity));
     }
 
     public float PaintBrushFlow
     {
         get => _paintBrushFlow;
-        set => SetField(ref _paintBrushFlow, Math.Clamp(value, 0.15f, 1f));
+        set => SetField(ref _paintBrushFlow, SafeClamp(value, 0.15f, 1f, _paintBrushFlow));
     }
 
     public float BrushNibAngleDegrees
     {
         get => _brushNibAngleDegrees;
-        set => SetField(ref _brushNibAngleDegrees, Math.Clamp(value, 0f, 90f));
+        set => SetField(ref _brushNibAngleDegrees, SafeClamp(value, 0f, 90f, _brushNibAngleDegrees));
     }
 
     public float BrushSoftness
     {
         get => _brushSoftness;
-        set => SetField(ref _brushSoftness, Math.Clamp(value, 0.10f, 1.0f));
+        set => SetField(ref _brushSoftness, SafeClamp(value, 0.10f, 1.0f, _brushSoftness));
     }
 
     public float BrushTexture
     {
         get => _brushTexture;
-        set => SetField(ref _brushTexture, Math.Clamp(value, 0.10f, 1.0f));
+        set => SetField(ref _brushTexture, SafeClamp(value, 0.10f, 1.0f, _brushTexture));
     }
 
     // Expanded Marks, Stamps & Redact properties
@@ -471,13 +501,13 @@ public sealed class AppState : INotifyPropertyChanged
     public float StampDefaultTiltDegrees
     {
         get => _stampDefaultTiltDegrees;
-        set => SetField(ref _stampDefaultTiltDegrees, Math.Clamp(value, -45f, 45f));
+        set => SetField(ref _stampDefaultTiltDegrees, SafeClamp(value, -45f, 45f, _stampDefaultTiltDegrees));
     }
 
     public float StampScale
     {
         get => _stampScale;
-        set => SetField(ref _stampScale, Math.Clamp(value, 0.6f, 2.2f));
+        set => SetField(ref _stampScale, SafeClamp(value, 0.6f, 2.2f, _stampScale));
     }
 
     public VectorMarkKind ActiveVectorMark
@@ -495,7 +525,7 @@ public sealed class AppState : INotifyPropertyChanged
     public float MarkScale
     {
         get => _markScale;
-        set => SetField(ref _markScale, Math.Clamp(value, 0.6f, 2.2f));
+        set => SetField(ref _markScale, SafeClamp(value, 0.6f, 2.2f, _markScale));
     }
 
     public RedactMode RedactMode
@@ -531,13 +561,13 @@ public sealed class AppState : INotifyPropertyChanged
     public float RedactStrength
     {
         get => _redactStrength;
-        set => SetField(ref _redactStrength, Math.Clamp(value, 4f, 40f));
+        set => SetField(ref _redactStrength, SafeClamp(value, 4f, 40f, _redactStrength));
     }
 
     public float RedactCornerRadius
     {
         get => _redactCornerRadius;
-        set => SetField(ref _redactCornerRadius, Math.Clamp(value, 0f, 32f));
+        set => SetField(ref _redactCornerRadius, SafeClamp(value, 0f, 32f, _redactCornerRadius));
     }
 
     public bool RedactShowBorder
@@ -573,7 +603,7 @@ public sealed class AppState : INotifyPropertyChanged
     public float HoldToSnapSeconds
     {
         get => _holdToSnapSeconds;
-        set => SetField(ref _holdToSnapSeconds, Math.Clamp(value, 0.5f, 4.0f));
+        set => SetField(ref _holdToSnapSeconds, SafeClamp(value, 0.5f, 4.0f, _holdToSnapSeconds));
     }
 
     // Dual Color 1 & Color 2
@@ -727,11 +757,23 @@ public sealed class AppState : INotifyPropertyChanged
 
     public void ResetColorToDefault()
     {
-        IsNoFill = false;
         StrokeOpacity = 1.0f;
         PrimaryColor = ColorPaletteData.DefaultColor.Color;
-        SecondaryColor = new SKColor(0x00, 0xD8, 0xFF);
+        _secondaryColor = new SKColor(0x00, 0xD8, 0xFF);
+        OnPropertyChanged(nameof(SecondaryColor));
+        IsNoFill = true;
         ActiveColorSlot = ColorSlot.Primary;
+    }
+
+    public void SetColorsWithoutRecentPush(SKColor primary, SKColor secondary, bool isNoFill)
+    {
+        _primaryColor = primary;
+        _secondaryColor = secondary;
+        OnPropertyChanged(nameof(PrimaryColor));
+        OnPropertyChanged(nameof(SecondaryColor));
+        OnPropertyChanged(nameof(ActiveColor));
+        OnPropertyChanged(nameof(ActiveColorHex));
+        IsNoFill = isNoFill;
     }
 
     // Shape settings
@@ -780,10 +822,18 @@ public sealed class AppState : INotifyPropertyChanged
 
     public void ApplyTextPreset(TextStylePreset preset)
     {
+        bool hadPresetOverrideFont = _textFontFamily is "Impact" or "Cascadia Code";
+        if (hadPresetOverrideFont && preset is not (TextStylePreset.Keycap or TextStylePreset.CodeSnippet or TextStylePreset.BoldVideoTitle))
+            _textFontFamily = "Segoe UI";
+
+        if (_textPreset == TextStylePreset.BoldVideoTitle && preset != TextStylePreset.BoldVideoTitle && Math.Abs(_textFontSize - 42f) < 0.01f)
+            _textFontSize = 22f;
+
         _textPreset = preset;
         switch (preset)
         {
             case TextStylePreset.Plain:
+                _textBold = true;
                 _textOutlineEnabled = false;
                 _textDropShadow = false;
                 _textBackgroundOpacity = 0f;
@@ -792,6 +842,7 @@ public sealed class AppState : INotifyPropertyChanged
                 _textCase = TextCaseMode.Normal;
                 break;
             case TextStylePreset.DarkGlassPill:
+                _textBold = true;
                 _textOutlineEnabled = false;
                 _textDropShadow = true;
                 _textBackgroundOpacity = 0.88f;
@@ -800,6 +851,7 @@ public sealed class AppState : INotifyPropertyChanged
                 _textCase = TextCaseMode.Normal;
                 break;
             case TextStylePreset.VividBadge:
+                _textBold = true;
                 _textOutlineEnabled = false;
                 _textDropShadow = true;
                 _textBackgroundOpacity = 1.0f;
@@ -808,6 +860,7 @@ public sealed class AppState : INotifyPropertyChanged
                 _textCase = TextCaseMode.Normal;
                 break;
             case TextStylePreset.StickyNote:
+                _textBold = false;
                 _textOutlineEnabled = false;
                 _textDropShadow = true;
                 _textBackgroundOpacity = 0.96f;
@@ -833,6 +886,7 @@ public sealed class AppState : INotifyPropertyChanged
                 _textOutlineWidth = 4.5f;
                 _textDropShadow = true;
                 _textBackgroundOpacity = 0f;
+                _textCornerRadius = 0f;
                 _textLetterSpacing = 1.2f;
                 _textCase = TextCaseMode.AllCaps;
                 break;
@@ -841,6 +895,7 @@ public sealed class AppState : INotifyPropertyChanged
                 _textOutlineEnabled = false;
                 _textDropShadow = true;
                 _textBackgroundOpacity = 0f;
+                _textCornerRadius = 0f;
                 _textLetterSpacing = 1.5f;
                 _textCase = TextCaseMode.AllCaps;
                 break;
@@ -864,6 +919,7 @@ public sealed class AppState : INotifyPropertyChanged
                 _textCase = TextCaseMode.Normal;
                 break;
             case TextStylePreset.SpeechPointer:
+                _textBold = true;
                 _textOutlineEnabled = false;
                 _textDropShadow = true;
                 _textBackgroundOpacity = 0.92f;
@@ -885,10 +941,14 @@ public sealed class AppState : INotifyPropertyChanged
                 _textOutlineEnabled = false;
                 _textDropShadow = false;
                 _textBackgroundOpacity = 0f;
+                _textCornerRadius = 0f;
                 _textLetterSpacing = 4.5f;
                 _textCase = TextCaseMode.AllCaps;
                 break;
         }
+
+        if (_textBackgroundOpacity > 0.01f)
+            _lastNonZeroTextBgOpacity = _textBackgroundOpacity;
 
         OnPropertyChanged(nameof(TextPreset));
         OnPropertyChanged(nameof(TextFontFamily));
@@ -919,7 +979,7 @@ public sealed class AppState : INotifyPropertyChanged
         get => _textFontSize;
         set
         {
-            float clamped = Math.Clamp(value, 8f, 160f);
+            float clamped = SafeClamp(value, 8f, 160f, _textFontSize);
             if (SetField(ref _textFontSize, clamped))
                 StateVisualChanged?.Invoke();
         }
@@ -970,7 +1030,7 @@ public sealed class AppState : INotifyPropertyChanged
     public float TextOutlineWidth
     {
         get => _textOutlineWidth;
-        set { if (SetField(ref _textOutlineWidth, Math.Clamp(value, 0.5f, 12f))) StateVisualChanged?.Invoke(); }
+        set { if (SetField(ref _textOutlineWidth, SafeClamp(value, 0.5f, 12f, _textOutlineWidth))) StateVisualChanged?.Invoke(); }
     }
 
     public bool TextDropShadow
@@ -982,13 +1042,13 @@ public sealed class AppState : INotifyPropertyChanged
     public float TextLetterSpacing
     {
         get => _textLetterSpacing;
-        set { if (SetField(ref _textLetterSpacing, Math.Clamp(value, 0f, 14f))) StateVisualChanged?.Invoke(); }
+        set { if (SetField(ref _textLetterSpacing, SafeClamp(value, 0f, 14f, _textLetterSpacing))) StateVisualChanged?.Invoke(); }
     }
 
     public float TextLineHeight
     {
         get => _textLineHeight;
-        set { if (SetField(ref _textLineHeight, Math.Clamp(value, 1.0f, 2.2f))) StateVisualChanged?.Invoke(); }
+        set { if (SetField(ref _textLineHeight, SafeClamp(value, 1.0f, 2.2f, _textLineHeight))) StateVisualChanged?.Invoke(); }
     }
 
     public float TextBackgroundOpacity
@@ -996,7 +1056,7 @@ public sealed class AppState : INotifyPropertyChanged
         get => _textBackgroundOpacity;
         set
         {
-            float clamped = Math.Clamp(value, 0f, 1f);
+            float clamped = SafeClamp(value, 0f, 1f, _textBackgroundOpacity);
             if (clamped > 0.01f)
                 _lastNonZeroTextBgOpacity = clamped;
             if (SetField(ref _textBackgroundOpacity, clamped))
@@ -1007,7 +1067,7 @@ public sealed class AppState : INotifyPropertyChanged
     public float TextCornerRadius
     {
         get => _textCornerRadius;
-        set { if (SetField(ref _textCornerRadius, Math.Clamp(value, 0f, 24f))) StateVisualChanged?.Invoke(); }
+        set { if (SetField(ref _textCornerRadius, SafeClamp(value, 0f, 24f, _textCornerRadius))) StateVisualChanged?.Invoke(); }
     }
 
     // Presentation & Overlays
@@ -1027,7 +1087,7 @@ public sealed class AppState : INotifyPropertyChanged
     public float SpotlightRadius
     {
         get => _spotlightRadius;
-        set { if (SetField(ref _spotlightRadius, Math.Clamp(value, 60f, 520f))) StateVisualChanged?.Invoke(); }
+        set { if (SetField(ref _spotlightRadius, SafeClamp(value, 60f, 520f, _spotlightRadius))) StateVisualChanged?.Invoke(); }
     }
 
     public bool IsZoomActive
@@ -1046,7 +1106,7 @@ public sealed class AppState : INotifyPropertyChanged
     public float ZoomFactor
     {
         get => _zoomFactor;
-        set { if (SetField(ref _zoomFactor, Math.Clamp(value, 2.0f, 4.0f))) StateVisualChanged?.Invoke(); }
+        set { if (SetField(ref _zoomFactor, SafeClamp(value, 2.0f, 4.0f, _zoomFactor))) StateVisualChanged?.Invoke(); }
     }
 
     public CanvasBackdropMode BackdropMode
@@ -1109,7 +1169,7 @@ public sealed class AppState : INotifyPropertyChanged
     public string PinnedWindowLabel
     {
         get => _pinnedWindowLabel;
-        set => SetField(ref _pinnedWindowLabel, value);
+        set => SetField(ref _pinnedWindowLabel, value ?? string.Empty);
     }
 
     public IntPtr PinnedWindowHandle

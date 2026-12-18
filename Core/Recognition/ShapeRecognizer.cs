@@ -308,6 +308,20 @@ public static class ShapeRecognizer
         }
 
         double snappedTilt = SnapAngleNearAxes(pcaAngleDeg, toleranceDeg: 5.0);
+        // Normalize rotation into [-45..45] by swapping rx/ry when near ±90° so Selection Box sits upright cleanly
+        double norm = ((snappedTilt % 180.0) + 180.0) % 180.0;
+        if (norm > 45.0 && norm < 135.0)
+        {
+            (rx, ry) = (ry, rx);
+            norm -= 90.0;
+        }
+        else if (norm >= 135.0)
+        {
+            norm -= 180.0;
+        }
+        if (Math.Abs(norm) <= 5.0)
+            norm = 0.0;
+
         var ellipse = new GeometricShapeItem
         {
             Kind = GeometricShapeKind.Ellipse,
@@ -318,7 +332,7 @@ public static class ShapeRecognizer
             OutlineStyle = ShapeOutlineStyle.Solid,
             FillStyle = ShapeFillStyle.NoFill,
             Rect = new SKRect(center.X - rx, center.Y - ry, center.X + rx, center.Y + ry),
-            RotationDegrees = snappedTilt
+            RotationDegrees = norm
         };
         return new RecognitionResult(ellipse, "Ellipse");
     }
@@ -332,6 +346,13 @@ public static class ShapeRecognizer
         double pcaAngleDeg,
         float avgSharpness)
     {
+        // Reject self-intersecting bowtie / figure-8 4-vertex polygons from convex quad snapping
+        if (SegmentsProperlyIntersect(v[0], v[1], v[2], v[3]) ||
+            SegmentsProperlyIntersect(v[1], v[2], v[3], v[0]))
+        {
+            return new RecognitionResult(CreateVectorPath(raw, v, isClosed: true, isSmooth: false), "Polygon");
+        }
+
         float[] sides = [Dist(v[0], v[1]), Dist(v[1], v[2]), Dist(v[2], v[3]), Dist(v[3], v[0])];
         float avgSide = (sides[0] + sides[1] + sides[2] + sides[3]) * 0.25f;
         float[] angles = [InteriorAngleDeg(v[3], v[0], v[1]), InteriorAngleDeg(v[0], v[1], v[2]), InteriorAngleDeg(v[1], v[2], v[3]), InteriorAngleDeg(v[2], v[3], v[0])];
@@ -339,10 +360,17 @@ public static class ShapeRecognizer
         bool allRightAngles = angles.All(a => MathF.Abs(a - 90f) <= 13f);
         if (allRightAngles)
         {
-            // Compute exact oriented width/height from average opposite edges
+            // Compute exact oriented width/height and circularly average all 4 edge angles
             float w = (sides[0] + sides[2]) * 0.5f;
             float h = (sides[1] + sides[3]) * 0.5f;
-            double edgeAngle = Math.Atan2(v[1].Y - v[0].Y, v[1].X - v[0].X) * 180.0 / Math.PI;
+            double a0 = Math.Atan2(v[1].Y - v[0].Y, v[1].X - v[0].X);
+            double a2 = Math.Atan2(v[0].Y - v[3].Y, v[0].X - v[3].X) - Math.PI * 0.5;
+            double a1 = Math.Atan2(v[2].Y - v[1].Y, v[2].X - v[1].X) - Math.PI * 0.5;
+            double a3 = Math.Atan2(v[2].Y - v[3].Y, v[2].X - v[3].X);
+            double sumSin = Math.Sin(a0) + Math.Sin(a3);
+            double sumCos = Math.Cos(a0) + Math.Cos(a3);
+            _ = a1; _ = a2;
+            double edgeAngle = Math.Atan2(sumSin, sumCos) * 180.0 / Math.PI;
             var qCenter = new SKPoint((v[0].X + v[1].X + v[2].X + v[3].X) * 0.25f, (v[0].Y + v[1].Y + v[2].Y + v[3].Y) * 0.25f);
             bool rounded = avgSharpness < 0.56f;
             return BuildSnappedRectangle(raw, qCenter, w, h, edgeAngle, rounded);
@@ -465,7 +493,12 @@ public static class ShapeRecognizer
             FillStyle = ShapeFillStyle.NoFill,
             IsClosed = isClosed,
             IsSmoothCurve = isSmooth,
-            SourceBrush = raw.Brush
+            SourceBrush = raw.Brush,
+            LeadHardness = raw.LeadHardness,
+            GrainIntensity = raw.GrainIntensity,
+            Flow = raw.Flow,
+            Softness = raw.Softness,
+            Texture = raw.Texture
         };
         vp.Points.AddRange(pts);
         return vp;
@@ -621,6 +654,7 @@ public static class ShapeRecognizer
         out int sharpCount,
         out int discretePeakCorners)
     {
+        float minVertexDist = Math.Max(10f, diag * 0.085f);
         List<int> idxList;
         if (isClosed)
         {
@@ -636,7 +670,10 @@ public static class ShapeRecognizer
             var firstHalf = RdpIndices(pts, 0, split, epsilon);
             var secondHalf = RdpIndices(pts, split, pts.Count - 1, epsilon);
             idxList = [.. firstHalf];
-            for (int i = 1; i < secondHalf.Count - 1; i++)
+            // Retain secondHalf[^1] (pts.Count - 1) if the closing gap is wide enough to represent a genuine distinct corner!
+            bool keepLastEndpoint = Dist(pts[0], pts[^1]) >= minVertexDist;
+            int endExclusive = keepLastEndpoint ? secondHalf.Count : secondHalf.Count - 1;
+            for (int i = 1; i < endExclusive; i++)
                 idxList.Add(secondHalf[i]);
         }
         else
@@ -645,7 +682,6 @@ public static class ShapeRecognizer
         }
 
         // Merge vertices that are too close together or nearly collinear (< 18 deg turn)
-        float minVertexDist = Math.Max(10f, diag * 0.085f);
         var cleanedIdx = new List<int>(idxList);
         for (int pass = 0; pass < 3; pass++)
         {
@@ -1043,36 +1079,67 @@ public static class ShapeRecognizer
         return Math.Abs(angleDeg - nearest45) <= toleranceDeg ? nearest45 : angleDeg;
     }
 
+    private static bool SegmentsProperlyIntersect(SKPoint a, SKPoint b, SKPoint c, SKPoint d)
+    {
+        static float Cross(SKPoint o, SKPoint p, SKPoint q) =>
+            (p.X - o.X) * (q.Y - o.Y) - (p.Y - o.Y) * (q.X - o.X);
+
+        float d1 = Cross(c, d, a);
+        float d2 = Cross(c, d, b);
+        float d3 = Cross(a, b, c);
+        float d4 = Cross(a, b, d);
+        return ((d1 > 1e-3f && d2 < -1e-3f) || (d1 < -1e-3f && d2 > 1e-3f)) &&
+               ((d3 > 1e-3f && d4 < -1e-3f) || (d3 < -1e-3f && d4 > 1e-3f));
+    }
+
     private static List<SKPoint> ResampleUniform(List<SKPoint> pts, int targetCount)
     {
         float total = ComputePathLength(pts);
-        if (total < 1e-3f || pts.Count < 2)
+        if (total < 1e-3f || pts.Count < 2 || targetCount < 2)
             return [.. pts];
 
         float step = total / (targetCount - 1);
         var result = new List<SKPoint>(targetCount) { pts[0] };
         float accum = 0f;
+        SKPoint segStart = pts[0];
 
-        var src = new List<SKPoint>(pts);
-        for (int i = 1; i < src.Count && result.Count < targetCount; i++)
+        for (int i = 1; i < pts.Count && result.Count < targetCount; i++)
         {
-            float d = Dist(src[i - 1], src[i]);
-            if (accum + d >= step && d > 1e-4f)
+            SKPoint segEnd = pts[i];
+            float d = Dist(segStart, segEnd);
+            if (d <= 1e-4f)
             {
-                float t = (step - accum) / d;
-                var q = new SKPoint(src[i - 1].X + t * (src[i].X - src[i - 1].X), src[i - 1].Y + t * (src[i].Y - src[i - 1].Y));
+                segStart = segEnd;
+                continue;
+            }
+
+            while (accum + d >= step && result.Count < targetCount)
+            {
+                float t = Math.Clamp((step - accum) / d, 0f, 1f);
+                var q = new SKPoint(
+                    segStart.X + t * (segEnd.X - segStart.X),
+                    segStart.Y + t * (segEnd.Y - segStart.Y));
                 result.Add(q);
-                src.Insert(i, q);
+                segStart = q;
+                d = Dist(segStart, segEnd);
                 accum = 0f;
+                if (d <= 1e-4f)
+                    break;
             }
-            else
-            {
-                accum += d;
-            }
+
+            accum += d;
+            segStart = segEnd;
         }
 
-        while (result.Count < targetCount)
-            result.Add(pts[^1]);
+        if (result.Count < targetCount)
+        {
+            while (result.Count < targetCount)
+                result.Add(pts[^1]);
+        }
+        else
+        {
+            result[targetCount - 1] = pts[^1];
+        }
 
         return result;
     }

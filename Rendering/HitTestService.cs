@@ -46,7 +46,68 @@ public static class HitTestService
         var box = GetSelectionBox(selectedItem);
         float axisLen = GetGizmoAxisLength(selectedItem);
 
-        // 1. Godot 2D Center Axis Gizmos (Move X/Y or Scale X/Y) checked first so axis-locked drags always trigger cleanly
+        // 1. Line endpoints, control point & rotation handle (prioritized ahead of interior gizmo stems!)
+        if (selectedItem is LineShapeItem line)
+        {
+            var localPt = line.WorldToLocal(worldPt, includeFlip: true);
+            if (Distance(localPt, line.Start) <= HandleHitRadius)
+                return SelectionHandle.LineStart;
+            if (Distance(localPt, line.End) <= HandleHitRadius)
+                return SelectionHandle.LineEnd;
+            if (line.UsesControlPoint &&
+                Distance(localPt, line.GetEffectiveControlPoint()) <= HandleHitRadius)
+                return SelectionHandle.LineControl;
+
+            if (Distance(pt, new SKPoint(box.MidX, box.Top - RotateHandleOffset)) <= HandleHitRadius + 2f)
+                return SelectionHandle.Rotate;
+
+            var lineGizmoHit = HitTestCenterAxisGizmo(pt, c, axisLen, mode);
+            if (lineGizmoHit != SelectionHandle.None)
+                return lineGizmoHit;
+
+            if (mode == TransformMode.Rotate &&
+                (SKRect.Inflate(box, 26f, 26f).Contains(pt) || Distance(pt, c) <= axisLen + 22f))
+                return SelectionHandle.GizmoRotateRing;
+
+            if (mode == TransformMode.Scale && (box.Contains(pt) || HitTestItem(line, worldPt)))
+                return SelectionHandle.Body;
+
+            return HitTestItem(line, worldPt) ? SelectionHandle.Body : SelectionHandle.None;
+        }
+
+        // 2. Top rotation handle & 8 standard perimeter bounding-box handles
+        // Checked BEFORE interior gizmo stems so compact items (<88px) never lose TopCenter / MiddleRight / Rotate!
+        if (Distance(pt, new SKPoint(box.MidX, box.Top - RotateHandleOffset)) <= HandleHitRadius + 2f)
+            return SelectionHandle.Rotate;
+
+        if (Distance(pt, new SKPoint(box.Left, box.Top)) <= HandleHitRadius) return SelectionHandle.TopLeft;
+        if (Distance(pt, new SKPoint(box.Right, box.Top)) <= HandleHitRadius) return SelectionHandle.TopRight;
+        if (Distance(pt, new SKPoint(box.Left, box.Bottom)) <= HandleHitRadius) return SelectionHandle.BottomLeft;
+        if (Distance(pt, new SKPoint(box.Right, box.Bottom)) <= HandleHitRadius) return SelectionHandle.BottomRight;
+
+        if (Distance(pt, new SKPoint(box.MidX, box.Top)) <= HandleHitRadius) return SelectionHandle.TopCenter;
+        if (Distance(pt, new SKPoint(box.MidX, box.Bottom)) <= HandleHitRadius) return SelectionHandle.BottomCenter;
+        if (Distance(pt, new SKPoint(box.Left, box.MidY)) <= HandleHitRadius) return SelectionHandle.MiddleLeft;
+        if (Distance(pt, new SKPoint(box.Right, box.MidY)) <= HandleHitRadius) return SelectionHandle.MiddleRight;
+
+        // 3. Godot 2D Center Axis Gizmos (Move X/Y or Scale X/Y)
+        var gizmoHit = HitTestCenterAxisGizmo(pt, c, axisLen, mode);
+        if (gizmoHit != SelectionHandle.None)
+            return gizmoHit;
+
+        // 4. Rotate Mode orbit zone (anywhere on or around the selected item rotates smoothly)
+        if (mode == TransformMode.Rotate &&
+            (SKRect.Inflate(box, 28f, 28f).Contains(pt) || Distance(pt, c) <= axisLen + 24f))
+            return SelectionHandle.GizmoRotateRing;
+
+        if (box.Contains(pt) || HitTestItem(selectedItem, worldPt))
+            return SelectionHandle.Body;
+
+        return SelectionHandle.None;
+    }
+
+    private static SelectionHandle HitTestCenterAxisGizmo(SKPoint pt, SKPoint c, float axisLen, TransformMode mode)
+    {
         if (mode == TransformMode.Move)
         {
             var xStart = new SKPoint(c.X + 8f, c.Y);
@@ -71,54 +132,6 @@ public static class HitTestService
             if (Distance(pt, yTip) <= GizmoHitTolerance + 4f || DistanceToSegment(pt, yStart, yTip) <= GizmoHitTolerance)
                 return SelectionHandle.GizmoScaleY;
         }
-
-        // 2. Line endpoints & control point
-        if (selectedItem is LineShapeItem line)
-        {
-            var localPt = line.WorldToLocal(worldPt, includeFlip: true);
-            if (Distance(localPt, line.Start) <= HandleHitRadius)
-                return SelectionHandle.LineStart;
-            if (Distance(localPt, line.End) <= HandleHitRadius)
-                return SelectionHandle.LineEnd;
-            if (line.UsesControlPoint &&
-                Distance(localPt, line.GetEffectiveControlPoint()) <= HandleHitRadius)
-                return SelectionHandle.LineControl;
-
-            if (Distance(pt, new SKPoint(box.MidX, box.Top - RotateHandleOffset)) <= HandleHitRadius + 2f)
-                return SelectionHandle.Rotate;
-
-            if (mode == TransformMode.Rotate &&
-                (SKRect.Inflate(box, 26f, 26f).Contains(pt) || Distance(pt, c) <= axisLen + 22f))
-                return SelectionHandle.GizmoRotateRing;
-
-            if (mode == TransformMode.Scale && (box.Contains(pt) || HitTestItem(line, worldPt)))
-                return SelectionHandle.Body;
-
-            return HitTestItem(line, worldPt) ? SelectionHandle.Body : SelectionHandle.None;
-        }
-
-        // 3. Top rotation handle & 8 standard bounding-box handles (always available across all modes)
-        if (Distance(pt, new SKPoint(box.MidX, box.Top - RotateHandleOffset)) <= HandleHitRadius + 2f)
-            return SelectionHandle.Rotate;
-
-        if (Distance(pt, new SKPoint(box.Left, box.Top)) <= HandleHitRadius) return SelectionHandle.TopLeft;
-        if (Distance(pt, new SKPoint(box.Right, box.Top)) <= HandleHitRadius) return SelectionHandle.TopRight;
-        if (Distance(pt, new SKPoint(box.Left, box.Bottom)) <= HandleHitRadius) return SelectionHandle.BottomLeft;
-        if (Distance(pt, new SKPoint(box.Right, box.Bottom)) <= HandleHitRadius) return SelectionHandle.BottomRight;
-
-        if (Distance(pt, new SKPoint(box.MidX, box.Top)) <= HandleHitRadius) return SelectionHandle.TopCenter;
-        if (Distance(pt, new SKPoint(box.MidX, box.Bottom)) <= HandleHitRadius) return SelectionHandle.BottomCenter;
-        if (Distance(pt, new SKPoint(box.Left, box.MidY)) <= HandleHitRadius) return SelectionHandle.MiddleLeft;
-        if (Distance(pt, new SKPoint(box.Right, box.MidY)) <= HandleHitRadius) return SelectionHandle.MiddleRight;
-
-        // 4. Rotate Mode orbit zone (anywhere on or around the selected item rotates smoothly)
-        if (mode == TransformMode.Rotate &&
-            (SKRect.Inflate(box, 28f, 28f).Contains(pt) || Distance(pt, c) <= axisLen + 24f))
-            return SelectionHandle.GizmoRotateRing;
-
-        if (box.Contains(pt) || HitTestItem(selectedItem, worldPt))
-            return SelectionHandle.Body;
-
         return SelectionHandle.None;
     }
 
@@ -221,8 +234,11 @@ public static class HitTestService
                    DistanceToSegment(pt, p2, line.End) <= tol;
         }
 
-        if (line.Kind is LineShapeKind.BraceBracketLine or LineShapeKind.DimensionLine)
+        if (line.Kind == LineShapeKind.DimensionLine)
         {
+            if (DistanceToSegment(pt, line.Start, line.End) <= tol)
+                return true;
+
             float dx = line.End.X - line.Start.X;
             float dy = line.End.Y - line.Start.Y;
             float len = MathF.Sqrt(dx * dx + dy * dy);
@@ -230,12 +246,52 @@ public static class HitTestService
             {
                 float nx = -dy / len;
                 float ny = dx / len;
-                float depth = Math.Clamp(len * 0.08f, 12f, 28f);
-                var mid = new SKPoint((line.Start.X + line.End.X) * 0.5f + nx * depth, (line.Start.Y + line.End.Y) * 0.5f + ny * depth);
-                if (DistanceToSegment(pt, line.Start, mid) <= tol + 6f ||
-                    DistanceToSegment(pt, mid, line.End) <= tol + 6f)
+                float maxHead = Math.Max(4f, Math.Min(48f, len * 0.42f));
+                float headLength = Math.Clamp(Math.Max(line.StrokeWidth * 3.5f, 15f), Math.Min(12f, maxHead), maxHead);
+                float tick = Math.Max(8f, headLength * 0.72f);
+                if (DistanceToSegment(pt, new SKPoint(line.Start.X + nx * tick, line.Start.Y + ny * tick), new SKPoint(line.Start.X - nx * tick, line.Start.Y - ny * tick)) <= tol)
+                    return true;
+                if (DistanceToSegment(pt, new SKPoint(line.End.X + nx * tick, line.End.Y + ny * tick), new SKPoint(line.End.X - nx * tick, line.End.Y - ny * tick)) <= tol)
                     return true;
             }
+            return false;
+        }
+
+        if (line.Kind == LineShapeKind.BraceBracketLine)
+        {
+            float dx = line.End.X - line.Start.X;
+            float dy = line.End.Y - line.Start.Y;
+            float len = MathF.Sqrt(dx * dx + dy * dy);
+            if (len <= 1f)
+                return Distance(pt, line.Start) <= tol;
+
+            float ux = dx / len;
+            float uy = dy / len;
+            float nx = -uy;
+            float ny = ux;
+            float depth = Math.Clamp(len * 0.14f, 10f, 34f);
+
+            SKPoint P(float along, float perp) =>
+                new(line.Start.X + ux * (len * along) + nx * (depth * perp),
+                    line.Start.Y + uy * (len * along) + ny * (depth * perp));
+
+            // Match the exact 4-cubic brace geometry rendered in CanvasRenderer (never hit empty chord space!)
+            using var brace = new SKPath();
+            brace.MoveTo(P(0f, 0f));
+            brace.CubicTo(P(0f, 0.65f), P(0.18f, 0.5f), P(0.36f, 0.5f));
+            brace.CubicTo(P(0.46f, 0.5f), P(0.49f, 0.75f), P(0.50f, 1.0f));
+            brace.CubicTo(P(0.51f, 0.75f), P(0.54f, 0.5f), P(0.64f, 0.5f));
+            brace.CubicTo(P(0.82f, 0.5f), P(1.0f, 0.65f), P(1.0f, 0f));
+
+            using var strokePaint = new SKPaint
+            {
+                Style = SKPaintStyle.Stroke,
+                StrokeWidth = tol * 2f,
+                StrokeCap = SKStrokeCap.Round,
+                StrokeJoin = SKStrokeJoin.Round
+            };
+            using var hitPath = new SKPath();
+            return strokePaint.GetFillPath(brace, hitPath) && hitPath.Contains(pt.X, pt.Y);
         }
 
         return DistanceToSegment(pt, line.Start, line.End) <= tol;
@@ -313,7 +369,7 @@ public static class HitTestService
         if (!SKRect.Inflate(bounds, tol, tol).Contains(pt))
             return false;
 
-        using var path = item.BuildPath();
+        var path = item.GetCachedPath();
         if (item.IsClosed && item.FillStyle != ShapeFillStyle.NoFill && path.Contains(pt.X, pt.Y))
             return true;
 

@@ -1,8 +1,11 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Threading;
 using KRLZPen.Core.Interop;
 using KRLZPen.Core.Localization;
 using KRLZPen.Core.Models;
@@ -45,28 +48,22 @@ public partial class SideSlidersWindow : Window
         _state.PropertyChanged += OnStatePropertyChanged;
         L.LanguageChanged += OnLanguageChanged;
 
-        SizeSlider.LostMouseCapture += (_, _) =>
-        {
-            if (_isDraggingSize)
-            {
-                _isDraggingSize = false;
-                LiveBadgePopup.IsOpen = false;
-                _overlayWindow.CommitLiveStyleAdjustment();
-            }
-        };
-        OpacitySlider.LostMouseCapture += (_, _) =>
-        {
-            if (_isDraggingOpacity)
-            {
-                _isDraggingOpacity = false;
-                LiveBadgePopup.IsOpen = false;
-                _overlayWindow.CommitLiveStyleAdjustment();
-            }
-        };
+        SizeSlider.LostMouseCapture += (_, _) => FinishSizeDrag();
+        SizeSlider.AddHandler(Thumb.DragCompletedEvent, new DragCompletedEventHandler((_, _) => FinishSizeDrag()));
+        OpacitySlider.LostMouseCapture += (_, _) => FinishOpacityDrag();
+        OpacitySlider.AddHandler(Thumb.DragCompletedEvent, new DragCompletedEventHandler((_, _) => FinishOpacityDrag()));
         SizeSlider.MouseLeave += (_, _) => { if (!_isDraggingSize) LiveBadgePopup.IsOpen = false; };
         OpacitySlider.MouseLeave += (_, _) => { if (!_isDraggingOpacity) LiveBadgePopup.IsOpen = false; };
         DragGrip.LostMouseCapture += (_, _) => _isDraggingWindow = false;
-        IsVisibleChanged += (_, _) => { if (!IsVisible) LiveBadgePopup.IsOpen = false; };
+        IsVisibleChanged += (_, _) =>
+        {
+            if (!IsVisible)
+            {
+                FinishSizeDrag();
+                FinishOpacityDrag();
+                LiveBadgePopup.IsOpen = false;
+            }
+        };
 
         SyncFromState();
         RefreshLocalizedTooltips();
@@ -89,22 +86,28 @@ public partial class SideSlidersWindow : Window
         OpacitySlider.ToolTip = L.T("sliders.opacity_tip");
     }
 
+    private (double MinPx, double MaxPx) GetActiveSizeRange()
+    {
+        var p = _state.ActiveProfile;
+        return (Math.Max(0.5, p.MinSize), Math.Max(p.MinSize + 1.0, p.MaxSize));
+    }
+
     /// <summary>
-    /// Quadratic mapping: t in [0, 1] -> size in [1, 60].
-    /// Lower half [0..0.42] covers 1px..11px with fine pixel control.
+    /// Quadratic mapping: t in [0, 1] -> size in [minPx, maxPx].
+    /// Lower half gives fine pixel control over thin stroke sizes while reaching 120px on Area Eraser.
     /// </summary>
-    public static float SliderToSizePx(double t)
+    public static float SliderToSizePx(double t, double minPx = MinSizePx, double maxPx = MaxSizePx)
     {
         double clamped = Math.Clamp(t, 0.0, 1.0);
-        double raw = MinSizePx + (MaxSizePx - MinSizePx) * (clamped * clamped);
+        double raw = minPx + (maxPx - minPx) * (clamped * clamped);
         return raw < 10.0
             ? (float)Math.Round(raw * 2.0) / 2f // 0.5px precision below 10px (1, 1.5, 2, 2.5, 3...)
             : (float)Math.Round(raw);
     }
 
-    public static double SizePxToSlider(float sizePx)
+    public static double SizePxToSlider(float sizePx, double minPx = MinSizePx, double maxPx = MaxSizePx)
     {
-        double norm = Math.Clamp((sizePx - MinSizePx) / (MaxSizePx - MinSizePx), 0.0, 1.0);
+        double norm = Math.Clamp((sizePx - minPx) / Math.Max(1.0, maxPx - minPx), 0.0, 1.0);
         return Math.Sqrt(norm);
     }
 
@@ -118,6 +121,7 @@ public partial class SideSlidersWindow : Window
         _hwndSource?.AddHook(WndProc);
 
         NativeMethods.ApplyToolWindowStyle(_hwnd, noActivate: true, clickThrough: false);
+        Capsule.CornerRadius = FluentBackdropHelper.IsWindows11OrNewer ? new CornerRadius(8) : new CornerRadius(0);
         FluentBackdropHelper.Apply(this, !_state.IsLightTheme);
         ApplyObsStealth();
     }
@@ -140,9 +144,12 @@ public partial class SideSlidersWindow : Window
     {
         if (msg == NativeMethods.WM_GETMINMAXINFO && lParam != IntPtr.Zero)
         {
+            var dpi = VisualTreeHelper.GetDpi(this);
+            double sx = dpi.DpiScaleX > 0.2 ? dpi.DpiScaleX : 1.0;
+            double sy = dpi.DpiScaleY > 0.2 ? dpi.DpiScaleY : 1.0;
             var mmi = Marshal.PtrToStructure<NativeMethods.MINMAXINFO>(lParam);
-            mmi.ptMinTrackSize.X = 34;
-            mmi.ptMinTrackSize.Y = 180;
+            mmi.ptMinTrackSize.X = (int)Math.Round(34 * sx);
+            mmi.ptMinTrackSize.Y = (int)Math.Round(180 * sy);
             Marshal.StructureToPtr(mmi, lParam, true);
             handled = true;
             return IntPtr.Zero;
@@ -178,6 +185,56 @@ public partial class SideSlidersWindow : Window
 
     public void PositionBesideDock(ToolbarWindow dock)
     {
+        if (_hwnd != IntPtr.Zero && dock.Handle != IntPtr.Zero &&
+            NativeMethods.GetWindowRect(dock.Handle, out var dockRect))
+        {
+            var (workPhys, scaleX, scaleY) = NativeMethods.GetMonitorWorkAreaPhysical(dock.Handle);
+            var myDpi = VisualTreeHelper.GetDpi(this);
+            double myScaleX = myDpi.DpiScaleX > 0.2 ? myDpi.DpiScaleX : scaleX;
+            double myScaleY = myDpi.DpiScaleY > 0.2 ? myDpi.DpiScaleY : scaleY;
+
+            int myWPhys = Math.Max(34, (int)Math.Round((ActualWidth > 1 ? ActualWidth : Width) * myScaleX));
+            int myHPhys = Math.Max(180, (int)Math.Round((ActualHeight > 1 ? ActualHeight : Height) * myScaleY));
+            if (NativeMethods.GetWindowRect(_hwnd, out var myRect))
+            {
+                int rw = myRect.Right - myRect.Left;
+                int rh = myRect.Bottom - myRect.Top;
+                if (rw >= 30) myWPhys = rw;
+                if (rh >= 150) myHPhys = rh;
+            }
+
+            int gapX = (int)Math.Round(8.0 * scaleX);
+            int gapY = (int)Math.Round(10.0 * scaleY);
+            int targetX;
+            int targetY;
+
+            if (_state.IsToolbarVertical)
+            {
+                int midWorkX = workPhys.Left + (workPhys.Right - workPhys.Left) / 2;
+                targetX = dockRect.Left < midWorkX
+                    ? dockRect.Right + gapX
+                    : dockRect.Left - myWPhys - gapX;
+
+                int dockH = dockRect.Bottom - dockRect.Top;
+                targetY = dockRect.Top + Math.Max(0, (dockH - myHPhys) / 2);
+            }
+            else
+            {
+                targetX = workPhys.Left + (int)Math.Round(10.0 * scaleX);
+                targetY = dockRect.Bottom + gapY;
+                if (targetY + myHPhys > workPhys.Bottom - (int)Math.Round(6.0 * scaleY))
+                    targetY = Math.Max(workPhys.Top + gapY, dockRect.Top - myHPhys - gapY);
+            }
+
+            var probe = new NativeMethods.POINT
+            {
+                X = (dockRect.Left + dockRect.Right) / 2,
+                Y = (dockRect.Top + dockRect.Bottom) / 2
+            };
+            NativeMethods.MoveWindowClampedPhysical(_hwnd, targetX, targetY, probe);
+            return;
+        }
+
         var workArea = NativeMethods.GetMonitorWorkAreaDip(dock);
         double myW = ActualWidth > 1 ? ActualWidth : Width;
         if (_state.IsToolbarVertical)
@@ -191,23 +248,22 @@ public partial class SideSlidersWindow : Window
         }
         else
         {
-            // Horizontal dock: snap cleanly to left or right screen edge vertically centered, avoiding overlap
             Left = workArea.Left + 10;
             Top = dock.Top + dock.ActualHeight + 10;
             if (Top + Height > workArea.Bottom - 6)
                 Top = Math.Max(workArea.Top + 10, dock.Top - Height - 10);
         }
-        double minLeft = workArea.Left + 4;
-        double maxLeft = Math.Max(minLeft, workArea.Right - myW - 4);
-        double minTop = workArea.Top + 4;
-        double maxTop = Math.Max(minTop, workArea.Bottom - Height - 4);
-
-        Left = Math.Clamp(Left, minLeft, maxLeft);
-        Top = Math.Clamp(Top, minTop, maxTop);
+        ClampToMonitorWorkArea();
     }
 
     public void ClampToMonitorWorkArea()
     {
+        if (_hwnd != IntPtr.Zero && NativeMethods.GetWindowRect(_hwnd, out var rect))
+        {
+            NativeMethods.MoveWindowClampedPhysical(_hwnd, rect.Left, rect.Top);
+            return;
+        }
+
         var workArea = NativeMethods.GetMonitorWorkAreaDip(this);
         double myW = ActualWidth > 1 ? ActualWidth : Width;
         double minLeft = workArea.Left + 4;
@@ -255,8 +311,9 @@ public partial class SideSlidersWindow : Window
         _suppressSync = true;
         try
         {
+            var (minPx, maxPx) = GetActiveSizeRange();
             if (!_isDraggingSize)
-                SizeSlider.Value = SizePxToSlider(_state.StrokeWidth);
+                SizeSlider.Value = SizePxToSlider(_state.StrokeWidth, minPx, maxPx);
             if (!_isDraggingOpacity)
                 OpacitySlider.Value = Math.Clamp(_state.StrokeOpacity * 100.0, 10.0, 100.0);
         }
@@ -266,21 +323,44 @@ public partial class SideSlidersWindow : Window
         }
     }
 
-    private void OnSizeSliderMouseDown(object sender, MouseButtonEventArgs e)
-    {
-        _isDraggingSize = true;
-        _overlayWindow.BeginLiveStyleAdjustment();
-        ShowLiveBadge(FormatSize(_state.StrokeWidth), SizeSlider);
-    }
-
-    private void OnSizeSliderMouseUp(object sender, MouseButtonEventArgs e)
+    private void FinishSizeDrag()
     {
         if (!_isDraggingSize)
             return;
 
         _isDraggingSize = false;
-        LiveBadgePopup.IsOpen = false;
+        if (!SizeSlider.IsMouseOver)
+            LiveBadgePopup.IsOpen = false;
         _overlayWindow.CommitLiveStyleAdjustment();
+    }
+
+    private void FinishOpacityDrag()
+    {
+        if (!_isDraggingOpacity)
+            return;
+
+        _isDraggingOpacity = false;
+        if (!OpacitySlider.IsMouseOver)
+            LiveBadgePopup.IsOpen = false;
+        _overlayWindow.CommitLiveStyleAdjustment();
+    }
+
+    private void OnSizeSliderMouseDown(object sender, MouseButtonEventArgs e)
+    {
+        _isDraggingSize = true;
+        _overlayWindow.BeginLiveStyleAdjustment();
+        ShowLiveBadge(FormatSize(_state.StrokeWidth), SizeSlider);
+        Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
+        {
+            if (_isDraggingSize && Mouse.LeftButton == MouseButtonState.Released)
+                FinishSizeDrag();
+        });
+    }
+
+    private void OnSizeSliderMouseUp(object sender, MouseButtonEventArgs e)
+    {
+        FinishSizeDrag();
+        LiveBadgePopup.IsOpen = false;
     }
 
     private void OnSizeValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
@@ -288,11 +368,14 @@ public partial class SideSlidersWindow : Window
         if (_suppressSync)
             return;
 
-        float sizePx = SliderToSizePx(e.NewValue);
+        var (minPx, maxPx) = GetActiveSizeRange();
+        float sizePx = SliderToSizePx(e.NewValue, minPx, maxPx);
         _state.StrokeWidth = sizePx;
         _overlayWindow.ApplyLiveStylePreviewToSelection();
         if (_isDraggingSize || SizeSlider.IsMouseOver)
             ShowLiveBadge(FormatSize(sizePx), SizeSlider);
+        if (_isDraggingSize && Mouse.Captured is null && Mouse.LeftButton == MouseButtonState.Released)
+            FinishSizeDrag();
     }
 
     private void OnOpacitySliderMouseDown(object sender, MouseButtonEventArgs e)
@@ -300,16 +383,17 @@ public partial class SideSlidersWindow : Window
         _isDraggingOpacity = true;
         _overlayWindow.BeginLiveStyleAdjustment();
         ShowLiveBadge($"{(int)Math.Round(OpacitySlider.Value)}%", OpacitySlider);
+        Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
+        {
+            if (_isDraggingOpacity && Mouse.LeftButton == MouseButtonState.Released)
+                FinishOpacityDrag();
+        });
     }
 
     private void OnOpacitySliderMouseUp(object sender, MouseButtonEventArgs e)
     {
-        if (!_isDraggingOpacity)
-            return;
-
-        _isDraggingOpacity = false;
+        FinishOpacityDrag();
         LiveBadgePopup.IsOpen = false;
-        _overlayWindow.CommitLiveStyleAdjustment();
     }
 
     private void OnOpacityValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
@@ -321,20 +405,36 @@ public partial class SideSlidersWindow : Window
         _overlayWindow.ApplyLiveStylePreviewToSelection();
         if (_isDraggingOpacity || OpacitySlider.IsMouseOver)
             ShowLiveBadge($"{(int)Math.Round(e.NewValue)}%", OpacitySlider);
+        if (_isDraggingOpacity && Mouse.Captured is null && Mouse.LeftButton == MouseButtonState.Released)
+            FinishOpacityDrag();
     }
 
     private void ShowLiveBadge(string text, UIElement target)
     {
         LiveBadgeText.Text = text;
         LiveBadgePopup.PlacementTarget = target;
-        var workArea = NativeMethods.GetMonitorWorkAreaDip(this);
-        bool nearRightEdge = Left > workArea.Left + workArea.Width * 0.7;
-        LiveBadgePopup.Placement = nearRightEdge ? System.Windows.Controls.Primitives.PlacementMode.Left : System.Windows.Controls.Primitives.PlacementMode.Right;
+
+        bool nearRightEdge;
+        if (_hwnd != IntPtr.Zero && NativeMethods.GetWindowRect(_hwnd, out var myRect))
+        {
+            var (workPhys, _, _) = NativeMethods.GetMonitorWorkAreaPhysical(_hwnd);
+            nearRightEdge = myRect.Left > workPhys.Left + (workPhys.Right - workPhys.Left) * 0.7;
+        }
+        else
+        {
+            var workArea = NativeMethods.GetMonitorWorkAreaDip(this);
+            nearRightEdge = Left > workArea.Left + workArea.Width * 0.7;
+        }
+
+        LiveBadgePopup.Placement = nearRightEdge ? PlacementMode.Left : PlacementMode.Right;
         LiveBadgePopup.VerticalOffset = 22;
         LiveBadgePopup.IsOpen = true;
 
-        if (_state.IsObsStealthEnabled && LiveBadgePopup.Child is System.Windows.Media.Visual v && PresentationSource.FromVisual(v) is HwndSource popupSrc && popupSrc.Handle != IntPtr.Zero)
-            NativeMethods.SetWindowDisplayAffinity(popupSrc.Handle, NativeMethods.WDA_EXCLUDEFROMCAPTURE);
+        if (LiveBadgePopup.Child is Visual v && PresentationSource.FromVisual(v) is HwndSource popupSrc && popupSrc.Handle != IntPtr.Zero)
+        {
+            uint affinity = _state.IsObsStealthEnabled ? NativeMethods.WDA_EXCLUDEFROMCAPTURE : NativeMethods.WDA_NONE;
+            NativeMethods.SetWindowDisplayAffinity(popupSrc.Handle, affinity);
+        }
     }
 
     private void OnDragMouseDown(object sender, MouseButtonEventArgs e)

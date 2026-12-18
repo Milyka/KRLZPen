@@ -13,8 +13,16 @@ namespace KRLZPen.UI.Popovers;
 /// </summary>
 public static class PopoverAnimator
 {
-    public static bool ShouldAnimate(AppState state) =>
-        state.SmoothAnimationsEnabled && SystemParameters.ClientAreaAnimation;
+    public static bool GlobalSmoothAnimations { get; set; } = true;
+
+    public static bool CanAnimateNow() =>
+        GlobalSmoothAnimations && SystemParameters.ClientAreaAnimation;
+
+    public static bool ShouldAnimate(AppState state)
+    {
+        GlobalSmoothAnimations = state.SmoothAnimationsEnabled;
+        return state.SmoothAnimationsEnabled && SystemParameters.ClientAreaAnimation;
+    }
 
     public static void CancelAll(FrameworkElement host, ScaleTransform scale, TranslateTransform translate)
     {
@@ -105,9 +113,16 @@ public static class PopoverAnimator
         bool animate,
         Action onCompleted)
     {
+        // Snapshot live animated values BEFORE CancelAll strips HoldEnd animation clocks
+        double startOpacity = double.IsFinite(host.Opacity) ? Math.Clamp(host.Opacity, 0.0, 1.0) : 1.0;
+        double startScaleX = double.IsFinite(scale.ScaleX) && scale.ScaleX > 0.1 ? scale.ScaleX : 1.0;
+        double startScaleY = double.IsFinite(scale.ScaleY) && scale.ScaleY > 0.1 ? scale.ScaleY : 1.0;
+        double startTx = double.IsFinite(translate.X) ? translate.X : 0.0;
+        double startTy = double.IsFinite(translate.Y) ? translate.Y : 0.0;
+
         CancelAll(host, scale, translate);
 
-        if (!animate)
+        if (!animate || startOpacity <= 0.02)
         {
             host.Opacity = 1.0;
             scale.ScaleX = 1.0;
@@ -118,15 +133,21 @@ public static class PopoverAnimator
             return;
         }
 
+        host.Opacity = startOpacity;
+        scale.ScaleX = startScaleX;
+        scale.ScaleY = startScaleY;
+        translate.X = startTx;
+        translate.Y = startTy;
+
         var closeEase = new CubicEase { EasingMode = EasingMode.EaseIn };
         var closeDuration = new Duration(TimeSpan.FromMilliseconds(110));
 
-        var fadeOut = new DoubleAnimation(host.Opacity, 0.0, closeDuration) { EasingFunction = closeEase };
+        var fadeOut = new DoubleAnimation(startOpacity, 0.0, closeDuration) { EasingFunction = closeEase };
         fadeOut.Completed += (_, _) => onCompleted();
 
         host.BeginAnimation(UIElement.OpacityProperty, fadeOut);
-        scale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(scale.ScaleX, 0.97, closeDuration) { EasingFunction = closeEase });
-        scale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(scale.ScaleY, 0.97, closeDuration) { EasingFunction = closeEase });
+        scale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(startScaleX, 0.97, closeDuration) { EasingFunction = closeEase });
+        scale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(startScaleY, 0.97, closeDuration) { EasingFunction = closeEase });
     }
 
     private static void ApplyStaggeredChildren(UIElement? content)

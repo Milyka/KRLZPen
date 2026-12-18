@@ -36,6 +36,8 @@ public sealed class ColorPopoverView : StackPanel
     private readonly Border _hueThumb;
     private readonly TextBox _hexBox;
     private readonly Ellipse _previewDot;
+    private readonly Ellipse _primarySlotDot;
+    private readonly Ellipse _secondarySlotDot;
 
     private float _hue;
     private float _sat;
@@ -95,16 +97,20 @@ public sealed class ColorPopoverView : StackPanel
         slotBar.Children.Add(rightTools);
 
         var slotButtons = new StackPanel { Orientation = Orientation.Horizontal };
-        slotButtons.Children.Add(BuildColorSlotChip(L.T("color.c1"), _state.PrimaryColor, _state.ActiveColorSlot == ColorSlot.Primary, () =>
+        var (c1Btn, c1Dot) = BuildColorSlotChip(L.T("color.c1"), _state.PrimaryColor, _state.ActiveColorSlot == ColorSlot.Primary, () =>
         {
             _state.ActiveColorSlot = ColorSlot.Primary;
             _onRefreshSelf();
-        }));
-        slotButtons.Children.Add(BuildColorSlotChip(L.T("color.c2"), _state.SecondaryColor, _state.ActiveColorSlot == ColorSlot.Secondary, () =>
+        });
+        var (c2Btn, c2Dot) = BuildColorSlotChip(L.T("color.c2"), _state.SecondaryColor, _state.ActiveColorSlot == ColorSlot.Secondary, () =>
         {
             _state.ActiveColorSlot = ColorSlot.Secondary;
             _onRefreshSelf();
-        }));
+        });
+        _primarySlotDot = c1Dot;
+        _secondarySlotDot = c2Dot;
+        slotButtons.Children.Add(c1Btn);
+        slotButtons.Children.Add(c2Btn);
         slotBar.Children.Add(slotButtons);
         Children.Add(slotBar);
 
@@ -122,7 +128,7 @@ public sealed class ColorPopoverView : StackPanel
                 bool selected = !isSecondaryNoFill && SameRgb(entry.Color, _state.ActiveColor);
                 var btn = PopoverUi.CreateCircularSwatchButton(
                     entry.Color,
-                    $"{entry.Name} ({entry.Hex})",
+                    $"{entry.GetLocalizedName(L.IsRussian)} ({entry.Hex})",
                     selected,
                     () => SelectColor(entry.Color),
                     diameter: 24);
@@ -156,7 +162,7 @@ public sealed class ColorPopoverView : StackPanel
         // 3. Bottom Action Rows: No Fill, Reset to Default, More Colors...
         var noFillIcon = new Grid { Width = 16, Height = 16 };
         noFillIcon.Children.Add(new Ellipse { Width = 14, Height = 14, Stroke = PopoverUi.TextSecondary, StrokeThickness = 1.4 });
-        noFillIcon.Children.Add(new Line { X1 = 3, Y1 = 13, X2 = 13, Y2 = 3, Stroke = new SolidColorBrush(Color.FromRgb(0xFF, 0x3B, 0x5C)), StrokeThickness = 1.6 });
+        noFillIcon.Children.Add(new Line { X1 = 3, Y1 = 13, X2 = 13, Y2 = 3, Stroke = PopoverUi.MakeFrozenBrush(Color.FromRgb(0xFF, 0x3B, 0x5C)), StrokeThickness = 1.6 });
 
         Children.Add(PopoverUi.CreateActionRowButton(
             L.T("color.no_fill"),
@@ -226,7 +232,7 @@ public sealed class ColorPopoverView : StackPanel
             Stroke = PopoverUi.BorderSubtle,
             StrokeThickness = 1.2,
             Margin = new Thickness(0, 0, 8, 0),
-            Fill = new SolidColorBrush(Color.FromRgb(_state.ActiveColor.Red, _state.ActiveColor.Green, _state.ActiveColor.Blue))
+            Fill = PopoverUi.MakeFrozenBrush(Color.FromRgb(_state.ActiveColor.Red, _state.ActiveColor.Green, _state.ActiveColor.Blue))
         };
         DockPanel.SetDock(_previewDot, Dock.Left);
         hexRow.Children.Add(_previewDot);
@@ -251,12 +257,12 @@ public sealed class ColorPopoverView : StackPanel
             FontSize = 12
         };
         _hexBox.TextChanged += OnHexTextChanged;
-        _hexBox.LostFocus += (_, _) => ApplyHexInput(allowShortHex: true);
+        _hexBox.LostFocus += (_, _) => CommitHexInput(revertIfInvalid: true);
         _hexBox.KeyDown += (_, e) =>
         {
             if (e.Key == Key.Enter)
             {
-                ApplyHexInput(allowShortHex: true);
+                CommitHexInput(revertIfInvalid: true);
                 e.Handled = true;
             }
         };
@@ -283,18 +289,19 @@ public sealed class ColorPopoverView : StackPanel
         UpdateSpectrumVisuals();
     }
 
-    private static Button BuildColorSlotChip(string label, SKColor color, bool isActive, Action onClick)
+    private static (Button Button, Ellipse Dot) BuildColorSlotChip(string label, SKColor color, bool isActive, Action onClick)
     {
         var content = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        content.Children.Add(new Ellipse
+        var dot = new Ellipse
         {
             Width = 13,
             Height = 13,
-            Fill = new SolidColorBrush(Color.FromRgb(color.Red, color.Green, color.Blue)),
+            Fill = PopoverUi.MakeFrozenBrush(Color.FromRgb(color.Red, color.Green, color.Blue)),
             Stroke = PopoverUi.BorderSubtle,
             StrokeThickness = 1,
             Margin = new Thickness(0, 0, 6, 0)
-        });
+        };
+        content.Children.Add(dot);
         content.Children.Add(new TextBlock
         {
             Text = label,
@@ -318,8 +325,9 @@ public sealed class ColorPopoverView : StackPanel
             Content = content,
             Template = PopoverUi.BuildRoundedButtonTemplate(14)
         };
+        FluentDockProps.SetIsActiveTool(btn, isActive);
         btn.Click += (_, _) => onClick();
-        return btn;
+        return (btn, dot);
     }
 
     private (Border, Ellipse) BuildSvSpectrum()
@@ -428,7 +436,7 @@ public sealed class ColorPopoverView : StackPanel
             Height = 16,
             CornerRadius = new CornerRadius(4),
             Background = Brushes.White,
-            BorderBrush = new SolidColorBrush(Color.FromRgb(0x11, 0x12, 0x15)),
+            BorderBrush = PopoverUi.MakeFrozenBrush(Color.FromRgb(0x11, 0x12, 0x15)),
             BorderThickness = new Thickness(1.2),
             IsHitTestVisible = false
         };
@@ -514,6 +522,7 @@ public sealed class ColorPopoverView : StackPanel
         var col = ColorPaletteData.FromHsv(_hue, _sat, _val);
         _state.PushRecentColor(col);
         _onCommitLiveDrag?.Invoke();
+        _onRefreshSelf();
     }
 
     private void UpdateSpectrumVisuals()
@@ -529,7 +538,12 @@ public sealed class ColorPopoverView : StackPanel
         Canvas.SetLeft(_hueThumb, Math.Clamp(_hue / 360.0 * 242.0 - 4.0, 0, 234));
 
         var col = _state.ActiveColor;
-        _previewDot.Fill = PopoverUi.MakeFrozenBrush(Color.FromRgb(col.Red, col.Green, col.Blue));
+        var brush = PopoverUi.MakeFrozenBrush(Color.FromRgb(col.Red, col.Green, col.Blue));
+        _previewDot.Fill = brush;
+        if (_state.ActiveColorSlot == ColorSlot.Primary)
+            _primarySlotDot.Fill = brush;
+        else
+            _secondarySlotDot.Fill = brush;
 
         _suppressHexChange = true;
         _hexBox.Text = ColorPaletteData.ToHex(col);
@@ -541,25 +555,16 @@ public sealed class ColorPopoverView : StackPanel
         if (_suppressHexChange)
             return;
 
-        // Only auto-apply full 6-digit hex mid-typing so typing "#FF3B5C" doesn't hijack at "#FF3"!
+        // Live-preview full 6/8-digit hex without pushing intermediate keystrokes into RecentColors or Undo stack
         string trimmed = (_hexBox.Text ?? string.Empty).Trim().TrimStart('#');
-        if (trimmed.Length == 6)
-            ApplyHexInput(allowShortHex: false);
-    }
-
-    private void ApplyHexInput(bool allowShortHex)
-    {
-        string trimmed = (_hexBox.Text ?? string.Empty).Trim().TrimStart('#');
-        if (!allowShortHex && trimmed.Length != 6)
-            return;
-
-        if (ColorPaletteData.TryParseHex(_hexBox.Text ?? string.Empty, out var parsed))
+        if (trimmed.Length is 6 or 8 && ColorPaletteData.TryParseHex(_hexBox.Text ?? string.Empty, out var parsed))
         {
             (_hue, _sat, _val) = ColorPaletteData.ToHsv(parsed);
             if (_state.ActiveColorSlot == ColorSlot.Secondary)
                 _state.IsNoFill = false;
-            _state.ActiveColor = parsed;
-            _onColorPicked(parsed);
+            _state.SetActiveColorLive(parsed);
+            if (_onLiveColorPreview is not null)
+                _onLiveColorPreview(parsed);
 
             if (_svCanvasBorder.Tag is Rectangle hueBg)
             {
@@ -569,7 +574,31 @@ public sealed class ColorPopoverView : StackPanel
             Canvas.SetLeft(_svThumb, Math.Clamp(_sat * 242.0 - 6.0, 0, 230));
             Canvas.SetTop(_svThumb, Math.Clamp((1.0 - _val) * 116.0 - 6.0, 0, 104));
             Canvas.SetLeft(_hueThumb, Math.Clamp(_hue / 360.0 * 242.0 - 4.0, 0, 234));
-            _previewDot.Fill = PopoverUi.MakeFrozenBrush(Color.FromRgb(parsed.Red, parsed.Green, parsed.Blue));
+            var brush = PopoverUi.MakeFrozenBrush(Color.FromRgb(parsed.Red, parsed.Green, parsed.Blue));
+            _previewDot.Fill = brush;
+            if (_state.ActiveColorSlot == ColorSlot.Primary)
+                _primarySlotDot.Fill = brush;
+            else
+                _secondarySlotDot.Fill = brush;
+        }
+    }
+
+    private void CommitHexInput(bool revertIfInvalid)
+    {
+        if (ColorPaletteData.TryParseHex(_hexBox.Text ?? string.Empty, out var parsed))
+        {
+            (_hue, _sat, _val) = ColorPaletteData.ToHsv(parsed);
+            if (_state.ActiveColorSlot == ColorSlot.Secondary)
+                _state.IsNoFill = false;
+            _state.ActiveColor = parsed;
+            _onColorPicked(parsed);
+            _onRefreshSelf();
+        }
+        else if (revertIfInvalid)
+        {
+            _suppressHexChange = true;
+            _hexBox.Text = ColorPaletteData.ToHex(_state.ActiveColor);
+            _suppressHexChange = false;
         }
     }
 

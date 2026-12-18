@@ -22,6 +22,7 @@
         <SolidColorBrush x:Key="FluentControlActive" Color="#1EFFFFFF" />
 
         <SolidColorBrush x:Key="FluentAccent" Color="#60CDFF" />
+        <SolidColorBrush x:Key="FluentOnAccent" Color="#111318" />
         <SolidColorBrush x:Key="FluentAccentSoft" Color="#3260CDFF" />
         <SolidColorBrush x:Key="FluentAccentBorder" Color="#AA60CDFF" />
         <SolidColorBrush x:Key="FluentDanger" Color="#FF5F6D" />
@@ -558,7 +559,7 @@
                                     Margin="0,0,7,0">
                                 <Path x:Name="CheckMark"
                                       Data="M3,8 L6.5,11.5 L12.5,4.5"
-                                      Stroke="#FFFFFF"
+                                      Stroke="{DynamicResource FluentOnAccent}"
                                       StrokeThickness="2.0"
                                       StrokeStartLineCap="Round"
                                       StrokeEndLineCap="Round"

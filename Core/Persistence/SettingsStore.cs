@@ -2,6 +2,7 @@ using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using KRLZPen.Core.Models;
+using SkiaSharp;
 
 namespace KRLZPen.Core.Persistence;
 
@@ -22,6 +23,26 @@ public sealed class UserSettingsData
     public double? ToolbarLeft { get; set; }
     public double? ToolbarTop { get; set; }
     public Dictionary<string, string>? CustomKeyBindings { get; set; }
+
+    // Colors, Shapes & Last Sub-Tools
+    public string PrimaryColorHex { get; set; } = "#FF3B5C";
+    public string SecondaryColorHex { get; set; } = "#00D8FF";
+    public bool IsNoFill { get; set; } = true;
+    public ShapeOutlineStyle ShapeOutlineStyle { get; set; } = ShapeOutlineStyle.Solid;
+    public ShapeFillStyle ShapeFillStyle { get; set; } = ShapeFillStyle.NoFill;
+    public ToolType LastShapeTool { get; set; } = ToolType.Arrow;
+    public ToolType LastEraserTool { get; set; } = ToolType.ObjectEraser;
+    public ToolType LastMarkTool { get; set; } = ToolType.Stamp;
+    public string? SelectedCustomStampId { get; set; }
+
+    // Typography defaults
+    public TextStylePreset TextPreset { get; set; } = TextStylePreset.DarkGlassPill;
+    public string TextFontFamily { get; set; } = "Segoe UI";
+    public float TextFontSize { get; set; } = 22f;
+    public bool TextBold { get; set; } = true;
+    public bool TextItalic { get; set; }
+    public bool TextOutlineEnabled { get; set; }
+    public bool TextDropShadow { get; set; } = true;
 
     // Independent Pencil & Paint Brush profiles
     public BrushKind LastPencilKind { get; set; } = BrushKind.StandardPencil;
@@ -74,10 +95,11 @@ public sealed class UserSettingsData
 
 /// <summary>
 /// Persists user preferences atomically as clean JSON at %LocalAppData%\KRLZPen\settings.json
-/// with finite-value guards and forward-compatible enum deserialization.
+/// with finite-value guards, Enum.IsDefined validation, and serialized atomic file writes.
 /// </summary>
 public static class SettingsStore
 {
+    private static readonly object SaveLock = new();
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
@@ -93,6 +115,9 @@ public static class SettingsStore
 
     private static float SafeClamp(float val, float min, float max, float fallback) =>
         float.IsFinite(val) ? Math.Clamp(val, min, max) : fallback;
+
+    private static TEnum SafeEnum<TEnum>(TEnum val, TEnum fallback) where TEnum : struct, Enum =>
+        Enum.IsDefined(val) ? val : fallback;
 
     public static UserSettingsData Load(string? customPath = null)
     {
@@ -124,14 +149,17 @@ public static class SettingsStore
         string path = customPath ?? SettingsFilePath;
         try
         {
-            string? dir = Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(dir))
-                Directory.CreateDirectory(dir);
+            lock (SaveLock)
+            {
+                string? dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir))
+                    Directory.CreateDirectory(dir);
 
-            string json = JsonSerializer.Serialize(settings, JsonOptions);
-            string tmpPath = path + ".tmp";
-            File.WriteAllText(tmpPath, json);
-            File.Move(tmpPath, path, overwrite: true);
+                string json = JsonSerializer.Serialize(settings, JsonOptions);
+                string tmpPath = $"{path}.{Guid.NewGuid():N}.tmp";
+                File.WriteAllText(tmpPath, json);
+                File.Move(tmpPath, path, overwrite: true);
+            }
         }
         catch
         {
@@ -151,9 +179,37 @@ public static class SettingsStore
         state.IsGamingSafeModeEnabled = s.IsGamingSafeModeEnabled;
         state.IsCompactDockEnabled = s.IsCompactDockEnabled;
         state.SmoothAnimationsEnabled = s.SmoothAnimationsEnabled;
-        state.ArrowheadStyle = s.ArrowheadStyle;
+        state.ArrowheadStyle = SafeEnum(s.ArrowheadStyle, ArrowheadStyle.OpenChevron);
         state.IsToolbarVertical = s.IsToolbarVertical;
         state.KeyBindings.ImportFromMap(s.CustomKeyBindings, notify: false);
+
+        SKColor prim = ColorPaletteData.TryParseHex(s.PrimaryColorHex, out var pCol) ? pCol : ColorPaletteData.DefaultColor.Color;
+        SKColor sec = ColorPaletteData.TryParseHex(s.SecondaryColorHex, out var sCol) ? sCol : new SKColor(0x00, 0xD8, 0xFF);
+        state.ShapeOutlineStyle = SafeEnum(s.ShapeOutlineStyle, ShapeOutlineStyle.Solid);
+        state.ShapeFillStyle = SafeEnum(s.ShapeFillStyle, ShapeFillStyle.NoFill);
+        state.SetColorsWithoutRecentPush(prim, sec, s.IsNoFill);
+
+        state.LastShapeTool = SafeEnum(s.LastShapeTool, ToolType.Arrow);
+        state.LastEraserTool = SafeEnum(s.LastEraserTool, ToolType.ObjectEraser);
+        state.LastMarkTool = SafeEnum(s.LastMarkTool, ToolType.Stamp);
+        state.SelectedCustomStampId = s.SelectedCustomStampId;
+        if (state.LastShapeTool == ToolType.CustomStamp && CustomStampStore.GetById(state.SelectedCustomStampId) is null)
+        {
+            var firstStamp = CustomStampStore.GetAll().FirstOrDefault();
+            if (firstStamp is not null)
+                state.SelectedCustomStampId = firstStamp.Id;
+            else
+                state.LastShapeTool = ToolType.Arrow;
+        }
+
+        state.ApplyTextPreset(SafeEnum(s.TextPreset, TextStylePreset.DarkGlassPill));
+        if (!string.IsNullOrWhiteSpace(s.TextFontFamily))
+            state.TextFontFamily = s.TextFontFamily;
+        state.TextFontSize = SafeClamp(s.TextFontSize, 8f, 160f, 22f);
+        state.TextBold = s.TextBold;
+        state.TextItalic = s.TextItalic;
+        state.TextOutlineEnabled = s.TextOutlineEnabled;
+        state.TextDropShadow = s.TextDropShadow;
 
         state.StandardPencilProfile.Size = SafeClamp(s.StandardPencilSize, 1f, 60f, 2.0f);
         state.StandardPencilProfile.Opacity = SafeClamp(s.StandardPencilOpacity, 0.1f, 1f, 1.0f);
@@ -162,7 +218,7 @@ public static class SettingsStore
         state.SketchPencilProfile.Size = SafeClamp(s.SketchPencilSize, 1f, 60f, 2.5f);
         state.SketchPencilProfile.Opacity = SafeClamp(s.SketchPencilOpacity, 0.1f, 1f, 0.92f);
         state.SketchPencilProfile.Smoothing = SafeClamp(s.SketchPencilSmoothing, 0f, 1f, 0.30f);
-        state.SketchLeadHardness = s.SketchLeadHardness;
+        state.SketchLeadHardness = SafeEnum(s.SketchLeadHardness, PencilLeadHardness.HB);
         state.SketchGrainIntensity = SafeClamp(s.SketchGrainIntensity, 0.1f, 1f, 0.55f);
         state.RibbonPencilProfile.Size = SafeClamp(s.RibbonPencilSize, 1f, 60f, 4.0f);
         state.RibbonPencilProfile.Opacity = SafeClamp(s.RibbonPencilOpacity, 0.1f, 1f, 1.0f);
@@ -172,9 +228,13 @@ public static class SettingsStore
         state.PaintBrushProfile.Size = SafeClamp(s.PaintBrushSize, 1f, 60f, 12.0f);
         state.PaintBrushProfile.Opacity = SafeClamp(s.PaintBrushOpacity, 0.1f, 1f, 0.90f);
         state.PaintBrushProfile.Smoothing = SafeClamp(s.PaintBrushSmoothing, 0f, 1f, 0.55f);
-        state.LastPencilKind = s.LastPencilKind;
-        state.LastPaintBrushKind = s.LastPaintBrushKind;
+
+        var loadedPencil = SafeEnum(s.LastPencilKind, BrushKind.StandardPencil);
+        state.LastPencilKind = loadedPencil.IsPencil() ? loadedPencil : BrushKind.StandardPencil;
+        var loadedBrush = SafeEnum(s.LastPaintBrushKind, BrushKind.CalligraphyBrush);
+        state.LastPaintBrushKind = !loadedBrush.IsPencil() ? loadedBrush : BrushKind.CalligraphyBrush;
         state.ActiveBrush = state.LastPencilKind;
+
         state.BrushNibAngleDegrees = SafeClamp(s.BrushNibAngleDegrees, 0f, 90f, 45f);
         state.BrushSoftness = SafeClamp(s.BrushSoftness, 0.1f, 1f, 0.65f);
         state.BrushTexture = SafeClamp(s.BrushTexture, 0.1f, 1f, 0.65f);
@@ -183,24 +243,28 @@ public static class SettingsStore
         state.ShapeProfile.Opacity = SafeClamp(s.ShapeOpacity, 0.1f, 1f, 1.0f);
         state.AreaEraserProfile.Size = SafeClamp(s.AreaEraserSize, 6f, 120f, 28.0f);
 
-        state.CounterFormat = s.CounterFormat;
+        state.CounterFormat = SafeEnum(s.CounterFormat, CounterFormat.Numbers);
         state.CounterAutoIncrement = s.CounterAutoIncrement;
-        state.CounterContainerShape = s.CounterContainerShape;
-        state.StampVisualStyle = s.StampVisualStyle;
-        state.CustomStampText = s.CustomStampText;
+        state.CounterContainerShape = SafeEnum(s.CounterContainerShape, CounterContainerShape.Circle);
+        state.StampVisualStyle = SafeEnum(s.StampVisualStyle, StampVisualStyle.SolidBadge);
+        state.CustomStampText = s.CustomStampText ?? "NOTE";
         state.StampDefaultTiltDegrees = SafeClamp(s.StampDefaultTiltDegrees, -45f, 45f, 0f);
         state.StampScale = SafeClamp(s.StampScale, 0.6f, 2.2f, 1.0f);
-        state.ActiveVectorMark = s.ActiveVectorMark;
-        state.MarkFrameStyle = s.MarkFrameStyle;
+        state.ActiveVectorMark = SafeEnum(s.ActiveVectorMark, VectorMarkKind.Checkmark);
+        state.MarkFrameStyle = SafeEnum(s.MarkFrameStyle, MarkFrameStyle.SolidCircle);
         state.MarkScale = SafeClamp(s.MarkScale, 0.6f, 2.2f, 1.0f);
-        state.RedactMode = s.RedactMode;
-        state.RedactShape = s.RedactShape;
+        state.RedactMode = SafeEnum(s.RedactMode, RedactMode.Pixelate);
+        state.RedactShape = SafeEnum(s.RedactShape, RedactShapeKind.RoundedRectangle);
         state.RedactStrength = SafeClamp(s.RedactStrength, 4f, 40f, 14f);
         state.RedactCornerRadius = SafeClamp(s.RedactCornerRadius, 0f, 32f, 8f);
         state.RedactShowBorder = s.RedactShowBorder;
-        state.RedactSolidOverlay = s.RedactSolidOverlay;
+        state.RedactSolidOverlay = SafeEnum(s.RedactSolidOverlay, RedactSolidOverlay.None);
         state.RedactLiveCapture = s.RedactLiveCapture;
-        state.RedactFreehandEffect = s.RedactFreehandEffect;
+        state.RedactFreehandEffect = SafeEnum(s.RedactFreehandEffect, RedactFreehandEffect.Pixelate);
+
+        // Gaming Safe Mode always boots into pass-through so games/desktop never start locked
+        if (state.IsGamingSafeModeEnabled)
+            state.IsDrawMode = false;
     }
 
     public static UserSettingsData CaptureFromState(AppState state, double? toolbarLeft = null, double? toolbarTop = null) =>
@@ -221,6 +285,24 @@ public static class SettingsStore
             ToolbarLeft = toolbarLeft,
             ToolbarTop = toolbarTop,
             CustomKeyBindings = state.KeyBindings.ExportToMap(),
+
+            PrimaryColorHex = ColorPaletteData.ToHex(state.PrimaryColor),
+            SecondaryColorHex = ColorPaletteData.ToHex(state.SecondaryColor),
+            IsNoFill = state.IsNoFill,
+            ShapeOutlineStyle = state.ShapeOutlineStyle,
+            ShapeFillStyle = state.ShapeFillStyle,
+            LastShapeTool = state.LastShapeTool,
+            LastEraserTool = state.LastEraserTool,
+            LastMarkTool = state.LastMarkTool,
+            SelectedCustomStampId = state.SelectedCustomStampId,
+
+            TextPreset = state.TextPreset,
+            TextFontFamily = state.TextFontFamily,
+            TextFontSize = state.TextFontSize,
+            TextBold = state.TextBold,
+            TextItalic = state.TextItalic,
+            TextOutlineEnabled = state.TextOutlineEnabled,
+            TextDropShadow = state.TextDropShadow,
 
             LastPencilKind = state.LastPencilKind,
             LastPaintBrushKind = state.LastPaintBrushKind,

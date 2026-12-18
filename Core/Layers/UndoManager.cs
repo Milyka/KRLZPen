@@ -209,6 +209,97 @@ public sealed class CompositeCommand : ICanvasCommand
 }
 
 /// <summary>
+/// Undoable layer addition so adding + deleting + undoing layers never desynchronizes indices.
+/// </summary>
+public sealed class AddLayerCommand : ICanvasCommand
+{
+    private readonly LayerContext _context;
+    private readonly LayerData _layer;
+    private readonly int _previousActiveIndex;
+
+    public AddLayerCommand(LayerContext context, LayerData layer)
+    {
+        _context = context;
+        _layer = layer;
+        _previousActiveIndex = context.ActiveLayerIndex;
+    }
+
+    public void Execute()
+    {
+        if (!_context.Layers.Contains(_layer))
+            _context.Layers.Add(_layer);
+        _context.ActiveLayerIndex = _context.Layers.IndexOf(_layer);
+    }
+
+    public void Undo()
+    {
+        if (_context.Layers.Count > 1)
+            _context.Layers.Remove(_layer);
+        _context.ActiveLayerIndex = Math.Clamp(_previousActiveIndex, 0, _context.Layers.Count - 1);
+    }
+
+    public void CollectReferencedItems(HashSet<CanvasItem> collector)
+    {
+        foreach (var item in _layer.Items) collector.Add(item);
+    }
+}
+
+/// <summary>
+/// Undoable layer reorder command keeping active layer selection and RemoveLayerCommand ordering consistent.
+/// </summary>
+public sealed class MoveLayerCommand : ICanvasCommand
+{
+    private readonly LayerContext _context;
+    private readonly int _fromIndex;
+    private readonly int _toIndex;
+
+    public MoveLayerCommand(LayerContext context, int fromIndex, int toIndex)
+    {
+        _context = context;
+        _fromIndex = fromIndex;
+        _toIndex = toIndex;
+    }
+
+    public void Execute() => Move(_fromIndex, _toIndex);
+    public void Undo() => Move(_toIndex, _fromIndex);
+
+    private void Move(int src, int dst)
+    {
+        if (src < 0 || src >= _context.Layers.Count || dst < 0 || dst >= _context.Layers.Count || src == dst)
+            return;
+
+        var layer = _context.Layers[src];
+        _context.Layers.RemoveAt(src);
+        _context.Layers.Insert(dst, layer);
+
+        if (_context.ActiveLayerIndex == src)
+            _context.ActiveLayerIndex = dst;
+        else if (_context.ActiveLayerIndex == dst)
+            _context.ActiveLayerIndex = src;
+    }
+}
+
+/// <summary>
+/// Undoable counter increment so pressing Ctrl+Z after placing a step stamp restores NextStepNumber too.
+/// </summary>
+public sealed class StepCounterIncrementCommand : ICanvasCommand
+{
+    private readonly LayerContext _context;
+    private readonly int _before;
+    private readonly int _after;
+
+    public StepCounterIncrementCommand(LayerContext context, int before, int after)
+    {
+        _context = context;
+        _before = before;
+        _after = after;
+    }
+
+    public void Execute() => _context.NextStepNumber = _after;
+    public void Undo() => _context.NextStepNumber = _before;
+}
+
+/// <summary>
 /// Undoable layer removal so pressing Ctrl+Z restores the deleted layer and keeps prior history consistent.
 /// Orphaned items are disposed safely when evicted from Undo history.
 /// </summary>
@@ -231,7 +322,7 @@ public sealed class RemoveLayerCommand : ICanvasCommand
     {
         _context.Layers.Remove(_layer);
         if (_context.Layers.Count == 0)
-            _context.Layers.Add(new LayerData("Layer 1", _context.Undo));
+            _context.Layers.Add(new LayerData(LayerContext.FormatDefaultLayerName(1), _context.Undo));
         _context.ActiveLayerIndex = Math.Clamp(_context.ActiveLayerIndex, 0, _context.Layers.Count - 1);
     }
 

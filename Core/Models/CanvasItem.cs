@@ -144,14 +144,16 @@ public abstract class CanvasItem : IDisposable
         return new SKPoint(b.MidX, b.MidY);
     }
 
-    public SKPoint WorldToLocal(SKPoint worldPt, bool includeFlip = true)
+    public SKPoint WorldToLocal(SKPoint worldPt, bool includeFlip = true) =>
+        WorldToLocalAboutCenter(worldPt, GetCenter(), includeFlip);
+
+    public SKPoint WorldToLocalAboutCenter(SKPoint worldPt, SKPoint center, bool includeFlip = true)
     {
         if (Math.Abs(RotationDegrees) < 1e-4 && (!includeFlip || (!FlipHorizontal && !FlipVertical)))
             return worldPt;
 
-        var c = GetCenter();
-        float dx = worldPt.X - c.X;
-        float dy = worldPt.Y - c.Y;
+        float dx = worldPt.X - center.X;
+        float dy = worldPt.Y - center.Y;
 
         if (Math.Abs(RotationDegrees) >= 1e-4)
         {
@@ -170,17 +172,19 @@ public abstract class CanvasItem : IDisposable
             if (FlipVertical) dy = -dy;
         }
 
-        return new SKPoint(c.X + dx, c.Y + dy);
+        return new SKPoint(center.X + dx, center.Y + dy);
     }
 
-    public SKPoint LocalToWorld(SKPoint localPt, bool includeFlip = false)
+    public SKPoint LocalToWorld(SKPoint localPt, bool includeFlip = false) =>
+        LocalToWorldAboutCenter(localPt, GetCenter(), includeFlip);
+
+    public SKPoint LocalToWorldAboutCenter(SKPoint localPt, SKPoint center, bool includeFlip = false)
     {
         if (Math.Abs(RotationDegrees) < 1e-4 && (!includeFlip || (!FlipHorizontal && !FlipVertical)))
             return localPt;
 
-        var c = GetCenter();
-        float dx = localPt.X - c.X;
-        float dy = localPt.Y - c.Y;
+        float dx = localPt.X - center.X;
+        float dy = localPt.Y - center.Y;
 
         if (includeFlip)
         {
@@ -199,7 +203,7 @@ public abstract class CanvasItem : IDisposable
             dy = ry;
         }
 
-        return new SKPoint(c.X + dx, c.Y + dy);
+        return new SKPoint(center.X + dx, center.Y + dy);
     }
 }
 
@@ -281,7 +285,10 @@ public sealed class FreehandStrokeItem : CanvasItem
             var s = Samples[i];
             Samples[i] = new StrokeSample(s.X + dx, s.Y + dy, s.Radius);
         }
-        InvalidateGeometry();
+        if (_cachedPath is not null)
+            _cachedPath.Offset(dx, dy);
+        if (!_boundsDirty)
+            _cachedBounds.Offset(dx, dy);
     }
 
     public override void ResizeToBounds(SKRect originalBounds, SKRect targetBounds)
@@ -474,6 +481,7 @@ public sealed class LineShapeItem : CanvasItem
 public sealed class GeometricShapeItem : CanvasItem
 {
     private SKPath? _cachedPath;
+    private SKPath? _cachedFillPath;
     private GeometricShapeKind _cachedPathKind;
     private SKRect _cachedPathRect;
 
@@ -492,22 +500,35 @@ public sealed class GeometricShapeItem : CanvasItem
             return _cachedPath;
 
         _cachedPath?.Dispose();
+        _cachedFillPath?.Dispose();
+        _cachedFillPath = null;
         _cachedPath = ShapeGeometryBuilder.BuildPath(Kind, norm);
         _cachedPathKind = Kind;
         _cachedPathRect = norm;
         return _cachedPath;
     }
 
+    public SKPath GetCachedFillPath()
+    {
+        var strokePath = GetCachedPath();
+        if (!ShapeGeometryBuilder.HasSeparateFillSilhouette(Kind))
+            return strokePath;
+
+        _cachedFillPath ??= ShapeGeometryBuilder.BuildFillSilhouettePath(Kind, Rect.Standardized);
+        return _cachedFillPath;
+    }
+
     public override void InvalidateGeometry()
     {
         _cachedPath?.Dispose();
         _cachedPath = null;
+        _cachedFillPath?.Dispose();
+        _cachedFillPath = null;
     }
 
     public override void Dispose()
     {
-        _cachedPath?.Dispose();
-        _cachedPath = null;
+        InvalidateGeometry();
     }
 
     public override SKRect GetBounds()
@@ -520,6 +541,12 @@ public sealed class GeometricShapeItem : CanvasItem
     public override void Translate(float dx, float dy)
     {
         Rect = new SKRect(Rect.Left + dx, Rect.Top + dy, Rect.Right + dx, Rect.Bottom + dy);
+        if (_cachedPath is not null && _cachedPathKind == Kind)
+        {
+            _cachedPath.Offset(dx, dy);
+            _cachedFillPath?.Offset(dx, dy);
+            _cachedPathRect = new SKRect(_cachedPathRect.Left + dx, _cachedPathRect.Top + dy, _cachedPathRect.Right + dx, _cachedPathRect.Bottom + dy);
+        }
     }
 
     public override void ResizeToBounds(SKRect originalBounds, SKRect targetBounds)
@@ -658,15 +685,10 @@ public sealed class MarkStampItem : CanvasItem
     public override void ResizeToBounds(SKRect originalBounds, SKRect targetBounds)
     {
         Center = new SKPoint(targetBounds.MidX, targetBounds.MidY);
-        if (IsTextStamp)
-        {
-            float scale = originalBounds.Height > 1f ? targetBounds.Height / originalBounds.Height : 1f;
-            Radius = Math.Clamp(Radius * scale, 10f, 84f);
-        }
-        else
-        {
-            Radius = Math.Clamp(Math.Min(targetBounds.Width, targetBounds.Height) * 0.5f, 10f, 84f);
-        }
+        float sx = originalBounds.Width > 1f ? targetBounds.Width / originalBounds.Width : 1f;
+        float sy = originalBounds.Height > 1f ? targetBounds.Height / originalBounds.Height : 1f;
+        float activeScale = MathF.Abs(sy - 1f) >= MathF.Abs(sx - 1f) ? sy : sx;
+        Radius = Math.Clamp(Radius * activeScale, 10f, 84f);
     }
 
     public override object CaptureSnapshot() =>
@@ -723,6 +745,8 @@ public sealed class MarkStampItem : CanvasItem
 
 public sealed class VectorPathItem : CanvasItem
 {
+    private SKPath? _cachedPath;
+
     public List<SKPoint> Points { get; } = [];
     public bool IsClosed { get; set; }
     public bool IsSmoothCurve { get; set; }
@@ -730,6 +754,29 @@ public sealed class VectorPathItem : CanvasItem
     public ShapeOutlineStyle OutlineStyle { get; set; } = ShapeOutlineStyle.Solid;
     public ShapeFillStyle FillStyle { get; set; } = ShapeFillStyle.NoFill;
     public BrushKind SourceBrush { get; set; } = BrushKind.StandardPencil;
+    public PencilLeadHardness LeadHardness { get; set; } = PencilLeadHardness.HB;
+    public float GrainIntensity { get; set; } = 0.55f;
+    public float Flow { get; set; } = 0.85f;
+    public float Softness { get; set; } = 0.65f;
+    public float Texture { get; set; } = 0.65f;
+
+    public SKPath GetCachedPath()
+    {
+        _cachedPath ??= BuildPath();
+        return _cachedPath;
+    }
+
+    public override void InvalidateGeometry()
+    {
+        _cachedPath?.Dispose();
+        _cachedPath = null;
+    }
+
+    public override void Dispose()
+    {
+        _cachedPath?.Dispose();
+        _cachedPath = null;
+    }
 
     public override SKRect GetBounds()
     {
@@ -753,6 +800,7 @@ public sealed class VectorPathItem : CanvasItem
     {
         for (int i = 0; i < Points.Count; i++)
             Points[i] = new SKPoint(Points[i].X + dx, Points[i].Y + dy);
+        _cachedPath?.Offset(dx, dy);
     }
 
     public override void ResizeToBounds(SKRect originalBounds, SKRect targetBounds)
@@ -769,6 +817,7 @@ public sealed class VectorPathItem : CanvasItem
                 targetBounds.Left + (p.X - originalBounds.Left) * sx,
                 targetBounds.Top + (p.Y - originalBounds.Top) * sy);
         }
+        InvalidateGeometry();
     }
 
     public SKPath BuildPath()
@@ -857,7 +906,7 @@ public sealed class VectorPathItem : CanvasItem
     }
 
     public override object CaptureSnapshot() =>
-        new VectorPathSnapshot(Color, FillColor, StrokeWidth, Opacity, RotationDegrees, FlipHorizontal, FlipVertical, IsClosed, IsSmoothCurve, CornerRadius, OutlineStyle, FillStyle, SourceBrush, [.. Points]);
+        new VectorPathSnapshot(Color, FillColor, StrokeWidth, Opacity, RotationDegrees, FlipHorizontal, FlipVertical, IsClosed, IsSmoothCurve, CornerRadius, OutlineStyle, FillStyle, SourceBrush, LeadHardness, GrainIntensity, Flow, Softness, Texture, [.. Points]);
 
     public override void RestoreSnapshot(object snapshot)
     {
@@ -875,8 +924,14 @@ public sealed class VectorPathItem : CanvasItem
         OutlineStyle = snap.OutlineStyle;
         FillStyle = snap.FillStyle;
         SourceBrush = snap.SourceBrush;
+        LeadHardness = snap.LeadHardness;
+        GrainIntensity = snap.GrainIntensity;
+        Flow = snap.Flow;
+        Softness = snap.Softness;
+        Texture = snap.Texture;
         Points.Clear();
         Points.AddRange(snap.Points);
+        InvalidateGeometry();
     }
 
     private sealed record VectorPathSnapshot(
@@ -893,6 +948,11 @@ public sealed class VectorPathItem : CanvasItem
         ShapeOutlineStyle OutlineStyle,
         ShapeFillStyle FillStyle,
         BrushKind SourceBrush,
+        PencilLeadHardness LeadHardness,
+        float GrainIntensity,
+        float Flow,
+        float Softness,
+        float Texture,
         List<SKPoint> Points);
 }
 
@@ -900,6 +960,7 @@ public sealed class BlurRedactItem : CanvasItem
 {
     private SKBitmap? _rawCaptureBitmap;
     private SKBitmap? _redactedBitmap;
+    private SKImage? _cachedRedactedImage;
 
     public SKRect Rect { get; set; }
     public RedactMode Mode { get; set; } = RedactMode.Pixelate;
@@ -933,10 +994,24 @@ public sealed class BlurRedactItem : CanvasItem
         {
             if (!ReferenceEquals(_redactedBitmap, value))
             {
+                _cachedRedactedImage?.Dispose();
+                _cachedRedactedImage = null;
                 _redactedBitmap?.Dispose();
                 _redactedBitmap = value;
             }
         }
+    }
+
+    public SKImage? GetCachedRedactedImage()
+    {
+        if (_redactedBitmap is null)
+            return null;
+        if (_cachedRedactedImage is null)
+        {
+            _redactedBitmap.SetImmutable();
+            _cachedRedactedImage = SKImage.FromBitmap(_redactedBitmap);
+        }
+        return _cachedRedactedImage;
     }
 
     public bool IsFreehandPath => Mode == RedactMode.FreehandBrush || Shape == RedactShapeKind.Freehand;
@@ -989,22 +1064,29 @@ public sealed class BlurRedactItem : CanvasItem
         Rect = new SKRect(
             targetBounds.Left,
             targetBounds.Top,
-            Math.Max(targetBounds.Left + 12f, targetBounds.Right),
-            Math.Max(targetBounds.Top + 12f, targetBounds.Bottom));
+            Math.Max(targetBounds.Left + TransformMath.MinVisualExtent, targetBounds.Right),
+            Math.Max(targetBounds.Top + TransformMath.MinVisualExtent, targetBounds.Bottom));
     }
 
-    public override object CaptureSnapshot() =>
-        new RedactSnapshot(
+    public override object CaptureSnapshot()
+    {
+        byte[]? rawPng = null;
+        if (_rawCaptureBitmap is { Width: > 0, Height: > 0 })
+        {
+            using var img = SKImage.FromBitmap(_rawCaptureBitmap);
+            using var encoded = img?.Encode(SKEncodedImageFormat.Png, 100);
+            rawPng = encoded?.ToArray();
+        }
+
+        return new RedactSnapshot(
             Color, FillColor, StrokeWidth, Opacity, RotationDegrees, FlipHorizontal, FlipVertical,
             Rect, Mode, Shape, Strength, CornerRadius, ShowBorder, SolidOverlay, IsLiveCapture,
-            FreehandEffect, BrushDiameter, [.. BrushPoints]);
+            FreehandEffect, BrushDiameter, [.. BrushPoints], rawPng);
+    }
 
     public override void RestoreSnapshot(object snapshot)
     {
         var snap = (RedactSnapshot)snapshot;
-        var prevMode = Mode;
-        var prevFreehandEffect = FreehandEffect;
-        float prevStrength = Strength;
 
         Color = snap.Color;
         FillColor = snap.FillColor;
@@ -1026,16 +1108,16 @@ public sealed class BlurRedactItem : CanvasItem
         BrushPoints.Clear();
         BrushPoints.AddRange(snap.BrushPoints);
 
-        // Only regenerate processed bitmap when effect parameters actually changed or bitmap is missing
+        if (snap.RawCapturePng is { Length: > 0 })
+        {
+            RawCaptureBitmap = SKBitmap.Decode(snap.RawCapturePng);
+        }
+
         if (Mode == RedactMode.SolidBar)
         {
             RedactedBitmap = null;
         }
-        else if (_rawCaptureBitmap is not null &&
-                 (_redactedBitmap is null ||
-                  prevMode != Mode ||
-                  prevFreehandEffect != FreehandEffect ||
-                  MathF.Abs(prevStrength - Strength) > 0.01f))
+        else if (_rawCaptureBitmap is not null)
         {
             RedactedBitmap = ScreenCaptureService.CreateProcessedRedactBitmap(
                 _rawCaptureBitmap,
@@ -1048,6 +1130,8 @@ public sealed class BlurRedactItem : CanvasItem
     public override void Dispose()
     {
         IsDisposed = true;
+        _cachedRedactedImage?.Dispose();
+        _cachedRedactedImage = null;
         RawCaptureBitmap = null;
         RedactedBitmap = null;
     }
@@ -1070,7 +1154,8 @@ public sealed class BlurRedactItem : CanvasItem
         bool IsLiveCapture,
         RedactFreehandEffect FreehandEffect,
         float BrushDiameter,
-        List<SKPoint> BrushPoints);
+        List<SKPoint> BrushPoints,
+        byte[]? RawCapturePng);
 }
 
 public sealed class TextCalloutItem : CanvasItem
@@ -1222,12 +1307,36 @@ public sealed class TextCalloutItem : CanvasItem
         FontSize = clampedFont;
 
         var newSz = MeasureTextBlock();
-        // Keep whichever edge stayed anchored during the drag (left vs right, top vs bottom)
-        bool rightAnchored = MathF.Abs(targetBounds.Right - originalBounds.Right) < MathF.Abs(targetBounds.Left - originalBounds.Left);
-        bool bottomAnchored = MathF.Abs(targetBounds.Bottom - originalBounds.Bottom) < MathF.Abs(targetBounds.Top - originalBounds.Top);
 
-        float newX = rightAnchored ? targetBounds.Right - newSz.Width : targetBounds.Left;
-        float newY = bottomAnchored ? targetBounds.Bottom - newSz.Height : targetBounds.Top;
+        bool centeredX = MathF.Abs(targetBounds.MidX - originalBounds.MidX) < 0.5f &&
+                         MathF.Abs(targetBounds.Width - originalBounds.Width) > 1.0f;
+        bool centeredY = MathF.Abs(targetBounds.MidY - originalBounds.MidY) < 0.5f &&
+                         MathF.Abs(targetBounds.Height - originalBounds.Height) > 1.0f;
+
+        float newX;
+        if (centeredX)
+        {
+            newX = originalBounds.MidX - newSz.Width * 0.5f;
+        }
+        else
+        {
+            bool pinRightToOrigRight = MathF.Abs(targetBounds.Right - originalBounds.Right) < 0.5f;
+            bool pinRightToOrigLeft = MathF.Abs(targetBounds.Right - originalBounds.Left) < 0.5f;
+            newX = (pinRightToOrigRight || pinRightToOrigLeft) ? targetBounds.Right - newSz.Width : targetBounds.Left;
+        }
+
+        float newY;
+        if (centeredY)
+        {
+            newY = originalBounds.MidY - newSz.Height * 0.5f;
+        }
+        else
+        {
+            bool pinBottomToOrigBottom = MathF.Abs(targetBounds.Bottom - originalBounds.Bottom) < 0.5f;
+            bool pinBottomToOrigTop = MathF.Abs(targetBounds.Bottom - originalBounds.Top) < 0.5f;
+            newY = (pinBottomToOrigBottom || pinBottomToOrigTop) ? targetBounds.Bottom - newSz.Height : targetBounds.Top;
+        }
+
         Position = new SKPoint(newX, newY);
     }
 
@@ -1320,8 +1429,8 @@ public sealed class CustomStampItem : CanvasItem
         Rect = new SKRect(
             targetBounds.Left,
             targetBounds.Top,
-            Math.Max(targetBounds.Left + 12f, targetBounds.Right),
-            Math.Max(targetBounds.Top + 12f, targetBounds.Bottom));
+            Math.Max(targetBounds.Left + TransformMath.MinVisualExtent, targetBounds.Right),
+            Math.Max(targetBounds.Top + TransformMath.MinVisualExtent, targetBounds.Bottom));
     }
 
     public override object CaptureSnapshot() =>

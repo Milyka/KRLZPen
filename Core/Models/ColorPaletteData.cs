@@ -6,6 +6,9 @@ namespace KRLZPen.Core.Models;
 public sealed record NamedColor(string Name, SKColor Color)
 {
     public string Hex => $"#{Color.Red:X2}{Color.Green:X2}{Color.Blue:X2}";
+
+    public string GetLocalizedName(bool isRussian) =>
+        isRussian ? ColorPaletteData.LocalizeName(Name) : Name;
 }
 
 /// <summary>
@@ -39,10 +42,7 @@ public static class ColorPaletteData
     private static NamedColor[,] BuildGrid()
     {
         var grid = new NamedColor[Rows, Columns];
-        // Light-to-dark multipliers for color columns (Rows 1..5)
-        // Positive = mix toward white (tint), Negative = mix toward black (shade)
         float[] colorSteps = [0.78f, 0.52f, 0.25f, -0.26f, -0.52f];
-        // Special grayscale ramps for White (col 0) and Black (col 1)
         byte[] whiteRamp = [0xEB, 0xD1, 0xB4, 0x8F, 0x6B];
         byte[] blackRamp = [0x9E, 0x73, 0x52, 0x35, 0x1E];
 
@@ -78,20 +78,47 @@ public static class ColorPaletteData
         return grid;
     }
 
+    public static string LocalizeName(string englishName)
+    {
+        if (string.IsNullOrEmpty(englishName))
+            return string.Empty;
+
+        string s = englishName
+            .Replace("Crimson Red", "Алый", StringComparison.Ordinal)
+            .Replace("Royal Blue", "Синий", StringComparison.Ordinal)
+            .Replace("White", "Белый", StringComparison.Ordinal)
+            .Replace("Black", "Чёрный", StringComparison.Ordinal)
+            .Replace("Crimson", "Алый", StringComparison.Ordinal)
+            .Replace("Orange", "Оранжевый", StringComparison.Ordinal)
+            .Replace("Amber", "Янтарный", StringComparison.Ordinal)
+            .Replace("Emerald", "Изумрудный", StringComparison.Ordinal)
+            .Replace("Cyan", "Голубой", StringComparison.Ordinal)
+            .Replace("Violet", "Фиолетовый", StringComparison.Ordinal)
+            .Replace("Magenta", "Пурпурный", StringComparison.Ordinal)
+            .Replace("Gray", "Серый", StringComparison.Ordinal)
+            .Replace("Charcoal", "Графитовый", StringComparison.Ordinal)
+            .Replace("Tint", "светлый", StringComparison.Ordinal)
+            .Replace("Shade", "тёмный", StringComparison.Ordinal);
+
+        return s;
+    }
+
     public static SKColor Blend(SKColor a, SKColor b, float t)
     {
-        t = Math.Clamp(t, 0f, 1f);
+        t = float.IsFinite(t) ? Math.Clamp(t, 0f, 1f) : 0f;
         byte r = (byte)Math.Clamp(MathF.Round(a.Red + (b.Red - a.Red) * t), 0, 255);
         byte g = (byte)Math.Clamp(MathF.Round(a.Green + (b.Green - a.Green) * t), 0, 255);
         byte bl = (byte)Math.Clamp(MathF.Round(a.Blue + (b.Blue - a.Blue) * t), 0, 255);
-        return new SKColor(r, g, bl);
+        byte al = (byte)Math.Clamp(MathF.Round(a.Alpha + (b.Alpha - a.Alpha) * t), 0, 255);
+        return new SKColor(r, g, bl, al);
     }
 
     public static SKColor FromHsv(float hDeg, float s, float v, byte alpha = 255)
     {
+        if (!float.IsFinite(hDeg)) hDeg = 0f;
         float h = ((hDeg % 360f) + 360f) % 360f;
-        s = Math.Clamp(s, 0f, 1f);
-        v = Math.Clamp(v, 0f, 1f);
+        s = float.IsFinite(s) ? Math.Clamp(s, 0f, 1f) : 0f;
+        v = float.IsFinite(v) ? Math.Clamp(v, 0f, 1f) : 0f;
 
         float c = v * s;
         float x = c * (1f - MathF.Abs((h / 60f) % 2f - 1f));
@@ -151,6 +178,13 @@ public static class ColorPaletteData
         if (clean.Length == 3)
         {
             clean = $"{clean[0]}{clean[0]}{clean[1]}{clean[1]}{clean[2]}{clean[2]}";
+        }
+        else if (clean.Length == 8)
+        {
+            // Support pasted WPF / SkiaSharp 8-digit #AARRGGBB strings (opacity is managed via StrokeOpacity)
+            if (!byte.TryParse(clean[0..2], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out _))
+                return false;
+            clean = clean[2..];
         }
 
         if (clean.Length != 6)

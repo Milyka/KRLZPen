@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -10,6 +11,7 @@ using KRLZPen.Core.Interop;
 using KRLZPen.Core.Localization;
 using KRLZPen.Core.Models;
 using KRLZPen.Core.Persistence;
+using KRLZPen.Core.Security;
 using KRLZPen.UI.Popovers;
 using Microsoft.Win32;
 using SkiaSharp;
@@ -37,11 +39,14 @@ public sealed class SettingsHubWindow : Window
     private readonly Action _onSettingsChanged;
     private readonly Action<string>? _onSelectCustomStamp;
     private readonly Action<bool>? _onHotkeyCaptureChanged;
+    private readonly Func<IReadOnlyCollection<HotkeyAction>>? _getFailedHotkeys;
 
     private IntPtr _hwnd;
     private HubTab _activeTab;
     private ContentControl _tabHost = null!;
     private readonly Dictionary<HubTab, Button> _navButtons = new();
+    private bool _suppressExternalRefresh;
+    private bool _suppressStampsChangedRefresh;
 
     // Hotkey capture state
     private HotkeyAction? _capturingAction;
@@ -77,19 +82,21 @@ public sealed class SettingsHubWindow : Window
         Action onSettingsChanged,
         Action<string>? onSelectCustomStamp = null,
         HubTab initialTab = HubTab.General,
-        Action<bool>? onHotkeyCaptureChanged = null)
+        Action<bool>? onHotkeyCaptureChanged = null,
+        Func<IReadOnlyCollection<HotkeyAction>>? getFailedHotkeys = null)
     {
         _state = state;
         _onSettingsChanged = onSettingsChanged;
         _onSelectCustomStamp = onSelectCustomStamp;
         _onHotkeyCaptureChanged = onHotkeyCaptureChanged;
+        _getFailedHotkeys = getFailedHotkeys;
         _activeTab = initialTab;
 
         Title = L.IsRussian ? "KRLZ Pen — Настройки и студия" : "KRLZ Pen — Settings & Studio";
-        Width = 860;
-        Height = 620;
-        MinWidth = 740;
-        MinHeight = 520;
+        Width = 880;
+        Height = 640;
+        MinWidth = 760;
+        MinHeight = 530;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         ResizeMode = ResizeMode.CanResize;
         Topmost = true;
@@ -102,9 +109,12 @@ public sealed class SettingsHubWindow : Window
         catch { }
 
         SourceInitialized += OnSourceInitialized;
+        Deactivated += OnWindowDeactivated;
         Closed += OnWindowClosed;
         PreviewKeyDown += OnWindowPreviewKeyDown;
+        _state.PropertyChanged += OnAppStatePropertyChanged;
         _state.KeyBindings.BindingsChanged += OnBindingsChanged;
+        FluentThemeManager.ThemeChanged += OnExternalThemeChanged;
         L.LanguageChanged += OnLanguageChanged;
         CustomStampStore.StampsChanged += OnStampsChanged;
 
@@ -145,14 +155,80 @@ public sealed class SettingsHubWindow : Window
             _onHotkeyCaptureChanged?.Invoke(now);
     }
 
+    private void OnWindowDeactivated(object? sender, EventArgs e)
+    {
+        if (_capturingAction.HasValue)
+        {
+            SetCapturingAction(null);
+            RenderActiveTab();
+        }
+    }
+
     private void OnWindowClosed(object? sender, EventArgs e)
     {
         SetCapturingAction(null);
+        Deactivated -= OnWindowDeactivated;
+        _state.PropertyChanged -= OnAppStatePropertyChanged;
         _state.KeyBindings.BindingsChanged -= OnBindingsChanged;
+        FluentThemeManager.ThemeChanged -= OnExternalThemeChanged;
         L.LanguageChanged -= OnLanguageChanged;
         CustomStampStore.StampsChanged -= OnStampsChanged;
         _importedPreviewBitmap?.Dispose();
         _importedPreviewBitmap = null;
+    }
+
+    private void NotifySettingsChangedInternal()
+    {
+        _suppressExternalRefresh = true;
+        try
+        {
+            _onSettingsChanged();
+        }
+        finally
+        {
+            _suppressExternalRefresh = false;
+        }
+    }
+
+    private void OnExternalThemeChanged()
+    {
+        if (_suppressExternalRefresh)
+            return;
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(OnExternalThemeChanged);
+            return;
+        }
+        if (_hwnd != IntPtr.Zero)
+            FluentBackdropHelper.RefreshTheme(this, !_state.IsLightTheme);
+        BuildChrome();
+        SwitchTab(_activeTab);
+    }
+
+    private void OnAppStatePropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (_suppressExternalRefresh)
+            return;
+        if (e.PropertyName is not (
+            nameof(AppState.IsGamingSafeModeEnabled) or
+            nameof(AppState.IsCompactDockEnabled) or
+            nameof(AppState.IsObsStealthEnabled) or
+            nameof(AppState.IsWindowPinEnabled) or
+            nameof(AppState.HoldToSnapEnabled) or
+            nameof(AppState.SelectedCustomStampId)))
+        {
+            return;
+        }
+
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(() => OnAppStatePropertyChanged(sender, e));
+            return;
+        }
+        if (e.PropertyName == nameof(AppState.IsObsStealthEnabled))
+            ApplyObsStealth();
+        if (_activeTab is HubTab.General or HubTab.CustomShapes)
+            RenderActiveTab();
     }
 
     private void OnBindingsChanged()
@@ -180,6 +256,8 @@ public sealed class SettingsHubWindow : Window
 
     private void OnStampsChanged()
     {
+        if (_suppressStampsChangedRefresh)
+            return;
         if (!Dispatcher.CheckAccess())
         {
             Dispatcher.BeginInvoke(OnStampsChanged);
@@ -223,9 +301,10 @@ public sealed class SettingsHubWindow : Window
             FontWeight = FontWeights.Bold,
             Foreground = PopoverUi.TextPrimary
         });
+        string ver = BuildIntegrityService.Current.Version;
         brandStack.Children.Add(new TextBlock
         {
-            Text = L.IsRussian ? "v1.2.0 · Студия и защита" : "v1.2.0 · Studio & Safety",
+            Text = L.IsRussian ? $"v{ver} · Студия и защита" : $"v{ver} · Studio & Safety",
             FontFamily = PopoverUi.FluentFont,
             FontSize = 11,
             Foreground = PopoverUi.Accent,
@@ -246,10 +325,26 @@ public sealed class SettingsHubWindow : Window
 
         var navList = new StackPanel();
         _navButtons.Clear();
-        AddNavButton(navList, HubTab.General, L.IsRussian ? "⚙  Основные и Игры" : "⚙  General & Gaming");
-        AddNavButton(navList, HubTab.Guide, L.IsRussian ? "📖  Справочник клавиш" : "📖  Shortcuts Guide");
-        AddNavButton(navList, HubTab.Hotkeys, L.IsRussian ? "⌨  Переназначение клавиш" : "⌨  Remap Hotkeys");
-        AddNavButton(navList, HubTab.CustomShapes, L.IsRussian ? "✨  Свои фигуры / Штампы" : "✨  Custom Shapes");
+        AddNavButton(
+            navList,
+            HubTab.General,
+            "M3,5.5 L15,5.5 M3,12.5 L15,12.5 M7,3.5 A2,2 0 1 1 6.99,3.5 Z M11,10.5 A2,2 0 1 1 10.99,10.5 Z",
+            L.IsRussian ? "Основные и Игры" : "General & Gaming");
+        AddNavButton(
+            navList,
+            HubTab.Guide,
+            "M3.5,3.5 L8.5,4.2 L8.5,14.5 L3.5,13.8 Z M14.5,3.5 L9.5,4.2 L9.5,14.5 L14.5,13.8 Z",
+            L.IsRussian ? "Справочник клавиш" : "Shortcuts Guide");
+        AddNavButton(
+            navList,
+            HubTab.Hotkeys,
+            "M2.5,5 L15.5,5 L15.5,13 L2.5,13 Z M5,8 L6,8 M8,8 L10,8 M12,8 L13,8 M6,10.5 L12,10.5",
+            L.IsRussian ? "Переназначение клавиш" : "Remap Hotkeys");
+        AddNavButton(
+            navList,
+            HubTab.CustomShapes,
+            "M9,2.5 L10.9,6.7 L15.5,7.2 L12,10.3 L13,14.8 L9,12.4 L5,14.8 L6,10.3 L2.5,7.2 L7.1,6.7 Z",
+            L.IsRussian ? "Свои фигуры / Штампы" : "Custom Shapes");
         navDock.Children.Add(navList);
 
         sidebar.Child = navDock;
@@ -267,18 +362,33 @@ public sealed class SettingsHubWindow : Window
         Content = root;
     }
 
-    private void AddNavButton(Panel parent, HubTab tab, string label)
+    private void AddNavButton(Panel parent, HubTab tab, string iconPathData, string label)
     {
+        var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        var iconEl = IconFactory.MakeStrokePath(iconPathData, PopoverUi.Accent, 14, 1.4);
+        row.Children.Add(new Border
+        {
+            Margin = new Thickness(0, 0, 9, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = iconEl
+        });
+        row.Children.Add(new TextBlock
+        {
+            Text = label,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis
+        });
+
         var btn = new Button
         {
-            Content = label,
+            Content = row,
             Height = 38,
-            Padding = new Thickness(12, 0, 12, 0),
+            Padding = new Thickness(11, 0, 10, 0),
             Margin = new Thickness(0, 2, 0, 4),
             HorizontalContentAlignment = HorizontalAlignment.Left,
             Cursor = Cursors.Hand,
             FontFamily = PopoverUi.FluentFont,
-            FontSize = 13,
+            FontSize = 12.5,
             BorderThickness = new Thickness(1),
             Template = PopoverUi.BuildRoundedButtonTemplate(8)
         };
@@ -289,12 +399,13 @@ public sealed class SettingsHubWindow : Window
 
     private void SwitchTab(HubTab tab)
     {
-        _capturingAction = null;
+        SetCapturingAction(null);
         _activeTab = tab;
 
         foreach (var kv in _navButtons)
         {
             bool active = kv.Key == tab;
+            FluentDockProps.SetIsActiveTool(kv.Value, active);
             kv.Value.Background = active ? PopoverUi.AccentSoft : Brushes.Transparent;
             kv.Value.BorderBrush = active ? PopoverUi.AccentBorder : Brushes.Transparent;
             kv.Value.Foreground = active ? PopoverUi.TextPrimary : PopoverUi.TextSecondary;
@@ -341,17 +452,17 @@ public sealed class SettingsHubWindow : Window
             val =>
             {
                 _state.IsGamingSafeModeEnabled = val;
-                _onSettingsChanged();
+                NotifySettingsChangedInternal();
             });
         gameCardStack.Children.Add(gameCheck);
 
         var applyPresetBtn = PopoverUi.CreatePillToggle(
             ru ? "Поставить игровые клавиши (F8 / F9 / Alt+1..8)" : "Apply Gaming Key Preset (F8 / F9 / Alt+1..8)",
-            isActive: false,
+            isActive: _state.KeyBindings.MatchesGamingSafePreset(),
             onClick: () =>
             {
                 _state.KeyBindings.ApplyGamingSafePreset(notify: true);
-                _onSettingsChanged();
+                NotifySettingsChangedInternal();
                 SwitchTab(HubTab.Hotkeys);
             });
         applyPresetBtn.Margin = new Thickness(26, 6, 0, 2);
@@ -366,33 +477,33 @@ public sealed class SettingsHubWindow : Window
             ru ? "Уменьшает высоту плавающей панели, чтобы она полностью помещалась на экранах с масштабом 125%–150%."
                : "Reduces floating dock height so every button fits cleanly on 125%–150% scaled laptop displays.",
             _state.IsCompactDockEnabled,
-            val => { _state.IsCompactDockEnabled = val; _onSettingsChanged(); }));
+            val => { _state.IsCompactDockEnabled = val; NotifySettingsChangedInternal(); }));
 
         dailyStack.Children.Add(MakeSettingToggle(
             ru ? "Невидимость для OBS / записи экрана (Stealth)" : "OBS / Capture Stealth Mode",
             ru ? "Прячет саму панель и поповеры от захвата экрана (рисунки на экране остаются видны)."
                : "Excludes KRLZ Pen floating panels from OBS and screen capture tools.",
             _state.IsObsStealthEnabled,
-            val => { _state.IsObsStealthEnabled = val; ApplyObsStealth(); _onSettingsChanged(); }));
+            val => { _state.IsObsStealthEnabled = val; ApplyObsStealth(); NotifySettingsChangedInternal(); }));
 
         dailyStack.Children.Add(MakeSettingToggle(
             ru ? "Привязка слоёв к окнам (Window-Pin)" : "Per-Window Layer Pinning (Window-Pin)",
             ru ? "У каждого окна будет свой отдельный слой рисунков. Если выключено — глобальные хуки Windows вообще не работают (максимум FPS в играх)."
                : "Gives each application window its own drawing layer. When off, global Win32 window hooks stay completely unloaded for maximum game FPS.",
             _state.IsWindowPinEnabled,
-            val => { _state.IsWindowPinEnabled = val; _onSettingsChanged(); }));
+            val => { _state.IsWindowPinEnabled = val; NotifySettingsChangedInternal(); }));
 
         dailyStack.Children.Add(MakeSettingToggle(
             ru ? "Умное выравнивание фигур (Hold-to-Snap)" : "Hold-to-Snap Shape Recognition",
             ru ? "Нарисовал от руки круг, стрелку или квадрат и задержал мышку на секунду — линия сама выровняется."
                : "Pause briefly at the end of a freehand stroke to snap it into a crisp arrow, circle, or box.",
             _state.HoldToSnapEnabled,
-            val => { _state.HoldToSnapEnabled = val; _onSettingsChanged(); }));
+            val => { _state.HoldToSnapEnabled = val; NotifySettingsChangedInternal(); }));
 
         dailyStack.Children.Add(MakeSettingToggle(
             ru ? "Запускать вместе с Windows" : "Start with Windows",
-            ru ? "Автоматический тихий старт в трее без прав администратора."
-               : "Starts quietly in the system tray at Windows sign-in (no admin rights needed).",
+            ru ? "Автоматический тихий старт в трее в режиме пропуска кликов без прав администратора."
+               : "Starts quietly in the system tray in click-through mode at Windows sign-in (no admin rights needed).",
             StartupRegistrationService.IsEnabled(),
             val => StartupRegistrationService.SetEnabled(val)));
 
@@ -403,20 +514,20 @@ public sealed class SettingsHubWindow : Window
         appearanceRow.Children.Add(PopoverUi.CreatePillToggle(
             ru ? "Тёмная тема" : "Dark Theme",
             !_state.IsLightTheme,
-            () => { _state.IsLightTheme = false; FluentThemeManager.ApplyTheme(_state); FluentBackdropHelper.RefreshTheme(this, true); _onSettingsChanged(); BuildChrome(); SwitchTab(HubTab.General); }));
+            () => { _state.IsLightTheme = false; NotifySettingsChangedInternal(); FluentBackdropHelper.RefreshTheme(this, true); BuildChrome(); SwitchTab(HubTab.General); }));
         appearanceRow.Children.Add(PopoverUi.CreatePillToggle(
             ru ? "Светлая тема" : "Light Theme",
             _state.IsLightTheme,
-            () => { _state.IsLightTheme = true; FluentThemeManager.ApplyTheme(_state); FluentBackdropHelper.RefreshTheme(this, false); _onSettingsChanged(); BuildChrome(); SwitchTab(HubTab.General); }));
+            () => { _state.IsLightTheme = true; NotifySettingsChangedInternal(); FluentBackdropHelper.RefreshTheme(this, false); BuildChrome(); SwitchTab(HubTab.General); }));
         appearanceRow.Children.Add(new Border { Width = 16 });
         appearanceRow.Children.Add(PopoverUi.CreatePillToggle(
             "Русский",
             ru,
-            () => { _state.LanguageCode = "ru"; L.SetLanguage("ru"); _onSettingsChanged(); }));
+            () => { _state.LanguageCode = "ru"; L.SetLanguage("ru"); NotifySettingsChangedInternal(); }));
         appearanceRow.Children.Add(PopoverUi.CreatePillToggle(
             "English",
             !ru,
-            () => { _state.LanguageCode = "en"; L.SetLanguage("en"); _onSettingsChanged(); }));
+            () => { _state.LanguageCode = "en"; L.SetLanguage("en"); NotifySettingsChangedInternal(); }));
 
         stack.Children.Add(PopoverUi.MakeSectionCard(appearanceRow, new Thickness(0, 4, 0, 8), new Thickness(12, 10, 12, 10)));
 
@@ -542,24 +653,30 @@ public sealed class SettingsHubWindow : Window
             ru ? "Нажми на кнопку справа от действия и нажми нужную комбинацию на клавиатуре. Справочник и все подсказки обновятся сразу."
                : "Click any key button and press your desired shortcut. The Shortcuts Guide and all tooltips update immediately."));
 
+        var failedActions = _getFailedHotkeys?.Invoke() ?? Array.Empty<HotkeyAction>();
+        bool gamingPresetActive = kb.MatchesGamingSafePreset();
+        bool defaultPresetActive = kb.MatchesDefaultPreset();
+
         var presetBar = new WrapPanel { Margin = new Thickness(0, 2, 0, 10) };
         presetBar.Children.Add(PopoverUi.CreatePillToggle(
-            ru ? "🎮 Игровой пресет (без Ctrl+Shift+WASD)" : "🎮 Gaming Preset (No Ctrl+Shift+WASD)",
-            isActive: true,
+            ru ? "Игровой пресет (F8 / F9 / Alt+1..8)" : "Gaming Preset (F8 / F9 / Alt+1..8)",
+            isActive: gamingPresetActive,
             onClick: () =>
             {
-                _capturingAction = null;
+                SetCapturingAction(null);
                 kb.ApplyGamingSafePreset(notify: true);
-                _onSettingsChanged();
+                NotifySettingsChangedInternal();
+                RenderActiveTab();
             }));
         presetBar.Children.Add(PopoverUi.CreatePillToggle(
-            ru ? "↺ Сбросить по умолчанию" : "↺ Reset Defaults",
-            isActive: false,
+            ru ? "Сбросить по умолчанию" : "Reset Defaults",
+            isActive: defaultPresetActive,
             onClick: () =>
             {
-                _capturingAction = null;
+                SetCapturingAction(null);
                 kb.ApplyDefaultPreset(notify: true);
-                _onSettingsChanged();
+                NotifySettingsChangedInternal();
+                RenderActiveTab();
             }));
         topStack.Children.Add(presetBar);
         DockPanel.SetDock(topStack, Dock.Top);
@@ -573,6 +690,8 @@ public sealed class SettingsHubWindow : Window
             var spec = kb.GetBinding(action);
             bool isCapturing = _capturingAction == action;
             bool isHazard = KeyBindingConfig.IsGamingHazard(spec);
+            bool isFailedInOs = !spec.IsEmpty && failedActions.Contains(action) &&
+                                !(_state.IsGamingSafeModeEnabled && isHazard);
 
             var rowGrid = new Grid { Margin = new Thickness(0, 3, 0, 3) };
             rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -588,12 +707,25 @@ public sealed class SettingsHubWindow : Window
                 FontWeight = FontWeights.Medium,
                 Foreground = PopoverUi.TextPrimary
             });
-            if (isHazard)
+            if (isFailedInOs)
             {
                 labelStack.Children.Add(new TextBlock
                 {
-                    Text = ru ? "⚠ Может совпасть с приседом/спринтом в играх (отключается в Игровом режиме)"
-                              : "⚠ May collide with crouch/sprint in games (auto-blocked in Gaming Safe Mode)",
+                    Text = ru ? "Конфликт в Windows: комбинация занята другой программой — выбери другую"
+                              : "OS shortcut conflict: already claimed by another app — choose a different key",
+                    FontFamily = PopoverUi.FluentFont,
+                    FontSize = 10.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = PopoverUi.Danger,
+                    Margin = new Thickness(0, 1, 0, 0)
+                });
+            }
+            else if (isHazard)
+            {
+                labelStack.Children.Add(new TextBlock
+                {
+                    Text = ru ? "Может совпасть с управлением в играх (автоматически блокируется в Игровом режиме)"
+                              : "May collide with game controls (auto-blocked in Gaming Safe Mode)",
                     FontFamily = PopoverUi.FluentFont,
                     FontSize = 10.5,
                     Foreground = PopoverUi.MakeFrozenBrush(Color.FromRgb(0xFF, 0xC4, 0x00)),
@@ -627,7 +759,8 @@ public sealed class SettingsHubWindow : Window
                 {
                     SetCapturingAction(null);
                     kb.SetBinding(action, KeyBindingSpec.Empty);
-                    _onSettingsChanged();
+                    NotifySettingsChangedInternal();
+                    RenderActiveTab();
                 },
                 tooltip: ru ? "Убрать клавишу" : "Unbind shortcut",
                 minWidth: 30);
@@ -639,7 +772,9 @@ public sealed class SettingsHubWindow : Window
             var card = new Border
             {
                 Background = PopoverUi.CardFill,
-                BorderBrush = isCapturing ? PopoverUi.Accent : PopoverUi.BorderSubtle,
+                BorderBrush = isCapturing
+                    ? PopoverUi.Accent
+                    : (isFailedInOs ? PopoverUi.Danger : PopoverUi.BorderSubtle),
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(8),
                 Padding = new Thickness(12, 8, 10, 8),
@@ -659,7 +794,7 @@ public sealed class SettingsHubWindow : Window
         if (!_capturingAction.HasValue)
             return;
 
-        Key key = e.Key == Key.System ? e.SystemKey : e.Key;
+        Key key = KeyBindingSpec.UnwrapKeyEvent(e);
         if (key == Key.Escape)
         {
             SetCapturingAction(null);
@@ -671,7 +806,7 @@ public sealed class SettingsHubWindow : Window
         var spec = KeyBindingSpec.FromWpfKey(Keyboard.Modifiers, key);
         if (spec.IsEmpty)
         {
-            // Ignore bare modifiers or unsafe standalone letter keys
+            // Ignore bare modifiers, IME process key, reserved F12, or unsafe standalone letter keys
             e.Handled = true;
             return;
         }
@@ -679,7 +814,8 @@ public sealed class SettingsHubWindow : Window
         var target = _capturingAction.Value;
         SetCapturingAction(null);
         _state.KeyBindings.SetBinding(target, spec, clearConflicts: true);
-        _onSettingsChanged();
+        NotifySettingsChangedInternal();
+        RenderActiveTab();
         e.Handled = true;
     }
 
@@ -698,17 +834,17 @@ public sealed class SettingsHubWindow : Window
             ru ? "Нарисуй свою фигуру пикселями прямо здесь или выбери любую картинку (PNG/JPG) — она сразу появится в «Фигурах» и на холсте!"
                : "Draw your own pixel-art shape right here or pick any image (PNG/JPG) — it becomes instantly usable on your screen!"));
 
-        // Editor split: Left = Pixel/Image Canvas, Right = Tools & Save
+        // Editor split: Left = Pixel/Image Canvas (288px = exact integer multiple of 16, 24, and 32!), Right = Tools & Save
         var editorGrid = new Grid { Margin = new Thickness(0, 4, 0, 12) };
-        editorGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(252) });
+        editorGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(294) });
         editorGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
         editorGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
         // Left: Canvas box
         var canvasBorder = new Border
         {
-            Width = 248,
-            Height = 248,
+            Width = 291,
+            Height = 291,
             CornerRadius = new CornerRadius(10),
             BorderBrush = PopoverUi.AccentBorder,
             BorderThickness = new Thickness(1.5),
@@ -719,9 +855,9 @@ public sealed class SettingsHubWindow : Window
 
         _pixelCanvasImage = new Image
         {
-            Width = 244,
-            Height = 244,
-            Stretch = Stretch.Uniform,
+            Width = 288,
+            Height = 288,
+            Stretch = Stretch.Fill,
             Cursor = Cursors.Cross
         };
         RenderOptions.SetBitmapScalingMode(_pixelCanvasImage, BitmapScalingMode.NearestNeighbor);
@@ -755,7 +891,7 @@ public sealed class SettingsHubWindow : Window
         }
 
         var importBtn = PopoverUi.CreatePillToggle(
-            ru ? "🖼 Выбрать картинку…" : "🖼 Pick Image…",
+            ru ? "Выбрать картинку…" : "Pick Image…",
             isActive: _importedPreviewBitmap is not null,
             onClick: ImportImageForStamp);
         importBtn.Margin = new Thickness(6, 0, 0, 0);
@@ -790,6 +926,8 @@ public sealed class SettingsHubWindow : Window
             }));
             mirrorRow.Children.Add(PopoverUi.CreatePillToggle(ru ? "Очистить" : "Clear", false, () =>
             {
+                if (!HasAnyPaintedPixels())
+                    return;
                 PushPixelUndo();
                 _pixelBuffer = new SKColor[_pixelGridSize, _pixelGridSize];
                 RefreshPixelPreviewImage();
@@ -871,7 +1009,7 @@ public sealed class SettingsHubWindow : Window
         saveRow.Children.Add(_stampNameBox);
 
         var saveBtn = PopoverUi.CreatePillToggle(
-            ru ? "💾 Сохранить фигуру" : "💾 Save Shape",
+            ru ? "Сохранить фигуру" : "Save Shape",
             isActive: true,
             onClick: SaveCurrentStamp,
             minWidth: 130);
@@ -971,11 +1109,23 @@ public sealed class SettingsHubWindow : Window
                 useBtn.Height = 24;
                 btnRow.Children.Add(useBtn);
 
-                var delBtn = PopoverUi.CreatePillToggle("✕", false, () =>
+                var delBtn = PopoverUi.CreatePillToggle("×", false, () =>
                 {
+                    bool wasSelected = string.Equals(_state.SelectedCustomStampId, st.Id, StringComparison.OrdinalIgnoreCase);
                     CustomStampStore.DeleteStamp(st.Id);
-                    if (_state.SelectedCustomStampId == st.Id)
-                        _state.SelectedCustomStampId = null;
+                    if (wasSelected)
+                    {
+                        var remaining = CustomStampStore.GetAll().FirstOrDefault();
+                        _state.SelectedCustomStampId = remaining?.Id;
+                        if (remaining is null)
+                        {
+                            if (_state.ActiveTool == ToolType.CustomStamp)
+                                _state.ActiveTool = ToolType.Arrow;
+                            if (_state.LastShapeTool == ToolType.CustomStamp)
+                                _state.LastShapeTool = ToolType.Arrow;
+                        }
+                        NotifySettingsChangedInternal();
+                    }
                 }, tooltip: ru ? "Удалить" : "Delete");
                 delBtn.Height = 24;
                 delBtn.Foreground = PopoverUi.Danger;
@@ -1027,9 +1177,21 @@ public sealed class SettingsHubWindow : Window
         }
     }
 
+    private bool HasAnyPaintedPixels()
+    {
+        for (int y = 0; y < _pixelGridSize; y++)
+            for (int x = 0; x < _pixelGridSize; x++)
+                if (_pixelBuffer[x, y].Alpha > 0)
+                    return true;
+        return false;
+    }
+
     private void OnPixelCanvasMouseDown(object sender, MouseButtonEventArgs e)
     {
         if (_importedPreviewBitmap is not null || _pixelCanvasImage is null)
+            return;
+
+        if (_isPixelPainting || _isPixelRightErasing)
             return;
 
         if (e.ChangedButton == MouseButton.Right)
@@ -1146,7 +1308,8 @@ public sealed class SettingsHubWindow : Window
     {
         if (_pixelCanvasImage is null) return;
 
-        const int previewPx = 240;
+        // 288 = LCM(16, 24, 32) * 3 -> exact 18px, 12px, and 9px cells with zero sub-pixel grid drift
+        const int previewPx = 288;
         using var bmp = new SKBitmap(new SKImageInfo(previewPx, previewPx, SKColorType.Bgra8888, SKAlphaType.Premul));
         using (var c = new SKCanvas(bmp))
         {
@@ -1247,37 +1410,48 @@ public sealed class SettingsHubWindow : Window
             isPixelArt = false;
             if (_stampTintMode)
             {
+                int w = _importedPreviewBitmap.Width;
+                int h = _importedPreviewBitmap.Height;
+                ReadOnlySpan<byte> srcBytes = _importedPreviewBitmap.GetPixelSpan();
+
                 // Preserve alpha on transparent PNG icons; strip white background only on fully opaque images
                 bool hasTransparentPixels = false;
-                for (int y = 0; y < _importedPreviewBitmap.Height && !hasTransparentPixels; y++)
+                for (int i = 3; i < srcBytes.Length; i += 4)
                 {
-                    for (int x = 0; x < _importedPreviewBitmap.Width; x++)
+                    if (srcBytes[i] < 220)
                     {
-                        if (_importedPreviewBitmap.GetPixel(x, y).Alpha < 220)
-                        {
-                            hasTransparentPixels = true;
-                            break;
-                        }
+                        hasTransparentPixels = true;
+                        break;
                     }
                 }
 
-                sprite = new SKBitmap(new SKImageInfo(_importedPreviewBitmap.Width, _importedPreviewBitmap.Height, SKColorType.Bgra8888, SKAlphaType.Premul));
-                for (int y = 0; y < _importedPreviewBitmap.Height; y++)
+                sprite = new SKBitmap(new SKImageInfo(w, h, SKColorType.Bgra8888, SKAlphaType.Premul));
+                Span<byte> dstBytes = sprite.GetPixelSpan();
+                dstBytes.Clear();
+
+                for (int i = 0; i + 3 < srcBytes.Length && i + 3 < dstBytes.Length; i += 4)
                 {
-                    for (int x = 0; x < _importedPreviewBitmap.Width; x++)
+                    byte b = srcBytes[i];
+                    byte g = srcBytes[i + 1];
+                    byte r = srcBytes[i + 2];
+                    byte a = srcBytes[i + 3];
+                    byte maskA;
+                    if (hasTransparentPixels)
                     {
-                        var px = _importedPreviewBitmap.GetPixel(x, y);
-                        byte a;
-                        if (hasTransparentPixels)
-                        {
-                            a = px.Alpha;
-                        }
-                        else
-                        {
-                            float lum = (0.299f * px.Red + 0.587f * px.Green + 0.114f * px.Blue) / 255f;
-                            a = lum > 0.92f ? (byte)0 : (byte)255;
-                        }
-                        sprite.SetPixel(x, y, a > 10 ? new SKColor(255, 255, 255, a) : SKColors.Transparent);
+                        maskA = a;
+                    }
+                    else
+                    {
+                        float lum = (0.299f * r + 0.587f * g + 0.114f * b) / 255f;
+                        maskA = lum > 0.92f ? (byte)0 : (byte)255;
+                    }
+
+                    if (maskA > 10)
+                    {
+                        dstBytes[i] = maskA;     // Premul white B
+                        dstBytes[i + 1] = maskA; // Premul white G
+                        dstBytes[i + 2] = maskA; // Premul white R
+                        dstBytes[i + 3] = maskA; // A
                     }
                 }
             }
@@ -1320,7 +1494,17 @@ public sealed class SettingsHubWindow : Window
                 ? (ru ? $"Фигура {CustomStampStore.GetAll().Count + 1}" : $"Shape {CustomStampStore.GetAll().Count + 1}")
                 : _stampNameDraft.Trim();
 
-            var saved = CustomStampStore.SaveStamp(sprite, name, isPixelArt, _stampTintMode, _editingStampId);
+            CustomStampDefinition? saved;
+            _suppressStampsChangedRefresh = true;
+            try
+            {
+                saved = CustomStampStore.SaveStamp(sprite, name, isPixelArt, _stampTintMode, _editingStampId);
+            }
+            finally
+            {
+                _suppressStampsChangedRefresh = false;
+            }
+
             if (saved is not null)
             {
                 _state.SelectedCustomStampId = saved.Id;
@@ -1330,7 +1514,18 @@ public sealed class SettingsHubWindow : Window
                 _importedPreviewBitmap = null;
                 _pixelBuffer = new SKColor[_pixelGridSize, _pixelGridSize];
                 _pixelUndo.Clear();
+                NotifySettingsChangedInternal();
                 RenderActiveTab();
+            }
+            else
+            {
+                MessageBox.Show(
+                    this,
+                    ru ? "Эта картинка полностью пустая или белая (в режиме штампа белый фон стал прозрачным). Отключи «Красить в цвет кисти» или выбери другую картинку."
+                       : "This image became completely transparent (pure white background was stripped in tint mode). Uncheck 'Tint to active brush color' or pick another image.",
+                    "KRLZ Pen",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
             }
         }
     }

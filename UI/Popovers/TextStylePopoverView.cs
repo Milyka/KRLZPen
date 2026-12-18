@@ -88,6 +88,7 @@ public sealed class TextStylePopoverView : StackPanel
             PopulateFonts(searchBox.Text);
         };
 
+        double savedFontScroll = state.TextFontScrollOffset;
         var fontScroll = new ScrollViewer
         {
             MaxHeight = 114,
@@ -95,11 +96,15 @@ public sealed class TextStylePopoverView : StackPanel
             Background = Brushes.Transparent,
             Content = _fontListPanel
         };
-        fontScroll.ScrollChanged += (_, e) => state.TextFontScrollOffset = e.VerticalOffset;
+        fontScroll.ScrollChanged += (_, e) =>
+        {
+            if (fontScroll.IsLoaded)
+                state.TextFontScrollOffset = e.VerticalOffset;
+        };
         fontScroll.Loaded += (_, _) =>
         {
-            if (state.TextFontScrollOffset > 0)
-                fontScroll.ScrollToVerticalOffset(state.TextFontScrollOffset);
+            if (savedFontScroll > 0)
+                fontScroll.ScrollToVerticalOffset(savedFontScroll);
         };
         body.Children.Add(PopoverUi.MakeSectionCard(fontScroll, new Thickness(0, 0, 0, 6), new Thickness(2, 2, 2, 2)));
 
@@ -161,7 +166,9 @@ public sealed class TextStylePopoverView : StackPanel
         };
         foreach (float sz in AppState.FontSizePresets)
             presetCombo.Items.Add((int)sz);
-        presetCombo.SelectedItem = (int)AppState.FontSizePresets.OrderBy(p => Math.Abs(p - state.TextFontSize)).First();
+        float exactPreset = AppState.FontSizePresets.FirstOrDefault(p => Math.Abs(p - state.TextFontSize) < 0.25f);
+        if (exactPreset > 0f)
+            presetCombo.SelectedItem = (int)exactPreset;
         presetCombo.SelectionChanged += (_, _) =>
         {
             if (presetCombo.SelectedItem is int chosen)
@@ -231,6 +238,7 @@ public sealed class TextStylePopoverView : StackPanel
                 Content = IconFactory.CreateAlignIcon(captured, isAlign ? PopoverUi.TextPrimary : PopoverUi.TextSecondary, 13),
                 Template = PopoverUi.BuildRoundedButtonTemplate(6)
             };
+            FluentDockProps.SetIsActiveTool(aBtn, isAlign);
             aBtn.Click += (_, _) => { state.TextAlign = captured; onStyleChanged(); onRefreshSelf(); };
             styleRow.Children.Add(aBtn);
         }
@@ -306,12 +314,7 @@ public sealed class TextStylePopoverView : StackPanel
             onDragStarted: () => _onBeginSliderDrag?.Invoke(),
             onDragCompleted: () => _onCommitSliderDrag?.Invoke()));
 
-        Children.Add(new ScrollViewer
-        {
-            MaxHeight = 460,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            Content = body
-        });
+        Children.Add(body);
     }
 
     private void PreviewSliderChange()
@@ -352,6 +355,16 @@ public sealed class TextStylePopoverView : StackPanel
     private Button CreateFontRow(string familyName)
     {
         bool active = string.Equals(_state.TextFontFamily, familyName, StringComparison.OrdinalIgnoreCase);
+        FontFamily sampleFont;
+        try
+        {
+            sampleFont = new FontFamily(familyName);
+        }
+        catch
+        {
+            sampleFont = PopoverUi.FluentFont;
+        }
+
         var btn = new Button
         {
             Height = 25,
@@ -360,12 +373,12 @@ public sealed class TextStylePopoverView : StackPanel
             Cursor = Cursors.Hand,
             Focusable = false,
             Background = active ? PopoverUi.AccentSoft : Brushes.Transparent,
-            BorderBrush = Brushes.Transparent,
-            BorderThickness = new Thickness(0),
+            BorderBrush = active ? PopoverUi.AccentBorder : Brushes.Transparent,
+            BorderThickness = new Thickness(active ? 1 : 0),
             Content = new TextBlock
             {
                 Text = familyName,
-                FontFamily = new FontFamily(familyName),
+                FontFamily = sampleFont,
                 FontSize = 12,
                 Foreground = PopoverUi.TextPrimary,
                 FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal,
@@ -373,6 +386,7 @@ public sealed class TextStylePopoverView : StackPanel
             },
             Template = PopoverUi.BuildRoundedButtonTemplate(5)
         };
+        FluentDockProps.SetIsActiveTool(btn, active);
         btn.Click += (_, _) =>
         {
             _state.TextFontFamily = familyName;

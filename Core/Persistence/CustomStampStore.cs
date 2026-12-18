@@ -1,4 +1,5 @@
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -28,6 +29,7 @@ public static class CustomStampStore
     private static readonly object Sync = new();
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
     private static readonly Dictionary<string, SKBitmap> BitmapCache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, SKImage> ImageCache = new(StringComparer.OrdinalIgnoreCase);
     private static List<CustomStampDefinition>? _cachedList;
 
     public static event Action? StampsChanged;
@@ -116,6 +118,36 @@ public static class CustomStampStore
         }
     }
 
+    /// <summary>
+    /// Returns a cached immutable SKImage for zero-allocation 60+ FPS canvas rendering.
+    /// </summary>
+    public static SKImage? LoadImage(string? id)
+    {
+        if (string.IsNullOrWhiteSpace(id))
+            return null;
+
+        lock (Sync)
+        {
+            if (ImageCache.TryGetValue(id, out var cachedImg) && cachedImg.Handle != IntPtr.Zero)
+                return cachedImg;
+        }
+
+        var bmp = LoadBitmap(id);
+        if (bmp is null)
+            return null;
+
+        lock (Sync)
+        {
+            if (ImageCache.TryGetValue(id, out var cachedImg) && cachedImg.Handle != IntPtr.Zero)
+                return cachedImg;
+
+            var img = SKImage.FromBitmap(bmp);
+            if (img is not null)
+                ImageCache[id] = img;
+            return img;
+        }
+    }
+
     public static BitmapSource? LoadThumbnailWpf(string id)
     {
         var bmp = LoadBitmap(id);
@@ -151,8 +183,36 @@ public static class CustomStampStore
         }
     }
 
+    public static bool HasVisiblePixels(SKBitmap? bitmap, byte alphaThreshold = 15)
+    {
+        if (bitmap is null || bitmap.Width <= 0 || bitmap.Height <= 0)
+            return false;
+
+        if (bitmap.ColorType is SKColorType.Bgra8888 or SKColorType.Rgba8888)
+        {
+            ReadOnlySpan<byte> bytes = bitmap.GetPixelSpan();
+            for (int i = 3; i < bytes.Length; i += 4)
+            {
+                if (bytes[i] >= alphaThreshold)
+                    return true;
+            }
+            return false;
+        }
+
+        for (int y = 0; y < bitmap.Height; y++)
+        {
+            for (int x = 0; x < bitmap.Width; x++)
+            {
+                if (bitmap.GetPixel(x, y).Alpha >= alphaThreshold)
+                    return true;
+            }
+        }
+        return false;
+    }
+
     /// <summary>
     /// Saves a newly created or edited pixel-art / imported image stamp to disk atomically.
+    /// Rejects completely transparent/invisible sprites.
     /// </summary>
     public static CustomStampDefinition? SaveStamp(
         SKBitmap sprite,
@@ -161,7 +221,7 @@ public static class CustomStampStore
         bool tintWithBrushColor,
         string? existingId = null)
     {
-        if (sprite is null || sprite.Width <= 0 || sprite.Height <= 0)
+        if (sprite is null || sprite.Width <= 0 || sprite.Height <= 0 || !HasVisiblePixels(sprite))
             return null;
 
         try
@@ -173,7 +233,7 @@ public static class CustomStampStore
 
             string fileName = $"{id}.png";
             string spritePath = GetSpritePath(fileName);
-            string tmpSprite = spritePath + ".tmp";
+            string tmpSprite = $"{spritePath}.{Guid.NewGuid():N}.tmp";
 
             byte[] pngBytes;
             using (var img = SKImage.FromBitmap(sprite))
@@ -210,6 +270,7 @@ public static class CustomStampStore
 
                 // Remove old entry from cache without disposing underneath any active render pass
                 BitmapCache.Remove(id);
+                ImageCache.Remove(id);
 
                 SaveIndexLocked(list);
             }
@@ -225,8 +286,9 @@ public static class CustomStampStore
     }
 
     /// <summary>
-    /// Imports a user-selected image (PNG/JPG/WebP/BMP/ICO), resizes to max 384px, optionally trims
-    /// empty transparent margins and optionally converts it to a white alpha-mask silhouette for tinting.
+    /// Imports a user-selected image (PNG/JPG/WebP/BMP/ICO) using SKCodec pre-scaling + direct Span pixel scans
+    /// (preventing multi-second UI freezes and 400 MB allocations on 4K/8K images), trims empty margins,
+    /// and optionally converts to a white alpha-mask silhouette for brush tinting.
     /// </summary>
     public static SKBitmap? PrepareImportedImage(string filePath, bool trimTransparentMargins, bool convertToSilhouetteMask, int maxDim = 384)
     {
@@ -235,27 +297,55 @@ public static class CustomStampStore
 
         try
         {
-            using var raw = SKBitmap.Decode(filePath);
-            if (raw is null || raw.Width <= 0 || raw.Height <= 0)
+            using var fs = File.OpenRead(filePath);
+            using var codec = SKCodec.Create(fs);
+            if (codec is null || codec.Info.Width <= 0 || codec.Info.Height <= 0)
                 return null;
 
-            // Normalize to Bgra8888 Premul
-            using var norm = new SKBitmap(new SKImageInfo(raw.Width, raw.Height, SKColorType.Bgra8888, SKAlphaType.Premul));
-            using (var c = new SKCanvas(norm))
+            // Pre-downscale gigantic source images (e.g., 4K/8K photos) to <= 1024px during decode!
+            int origMax = Math.Max(codec.Info.Width, codec.Info.Height);
+            int workingCap = Math.Max(maxDim * 2, 1024);
+            SKSizeI decodeSize = codec.Info.Size;
+            if (origMax > workingCap)
             {
+                float preScale = (float)workingCap / origMax;
+                decodeSize = codec.GetScaledDimensions(preScale);
+            }
+
+            var decodeInfo = new SKImageInfo(
+                Math.Max(1, decodeSize.Width),
+                Math.Max(1, decodeSize.Height),
+                SKColorType.Bgra8888,
+                SKAlphaType.Premul);
+
+            using var norm = new SKBitmap(decodeInfo);
+            var result = codec.GetPixels(decodeInfo, norm.GetPixels());
+            if (result is not (SKCodecResult.Success or SKCodecResult.IncompleteInput))
+            {
+                // Fallback to standard decode + canvas draw if codec doesn't support direct scaling
+                fs.Position = 0;
+                using var raw = SKBitmap.Decode(fs);
+                if (raw is null || raw.Width <= 0 || raw.Height <= 0)
+                    return null;
+                using var c = new SKCanvas(norm);
                 c.Clear(SKColors.Transparent);
-                c.DrawBitmap(raw, 0, 0);
+                c.DrawBitmap(raw, new SKRect(0, 0, decodeInfo.Width, decodeInfo.Height));
             }
 
             SKRectI crop = new(0, 0, norm.Width, norm.Height);
             if (trimTransparentMargins)
             {
                 int minX = norm.Width, minY = norm.Height, maxX = -1, maxY = -1;
-                for (int y = 0; y < norm.Height; y++)
+                ReadOnlySpan<uint> pixels = MemoryMarshal.Cast<byte, uint>(norm.GetPixelSpan());
+                int w = norm.Width;
+                int h = norm.Height;
+                for (int y = 0; y < h; y++)
                 {
-                    for (int x = 0; x < norm.Width; x++)
+                    int rowStart = y * w;
+                    for (int x = 0; x < w; x++)
                     {
-                        if (norm.GetPixel(x, y).Alpha > 10)
+                        byte alpha = (byte)(pixels[rowStart + x] >> 24);
+                        if (alpha > 10)
                         {
                             if (x < minX) minX = x;
                             if (y < minY) minY = y;
@@ -285,46 +375,56 @@ public static class CustomStampStore
 
             if (convertToSilhouetteMask)
             {
-                // Detect if the image already uses alpha transparency (e.g., white icon on transparent PNG).
-                // Only strip white background by luminance when the source image is fully opaque (e.g. JPEG/BMP).
+                Span<byte> outBytes = output.GetPixelSpan();
                 bool hasTransparentPixels = false;
-                for (int y = 0; y < output.Height && !hasTransparentPixels; y++)
+                for (int i = 3; i < outBytes.Length; i += 4)
                 {
-                    for (int x = 0; x < output.Width; x++)
+                    if (outBytes[i] < 220)
                     {
-                        if (output.GetPixel(x, y).Alpha < 220)
-                        {
-                            hasTransparentPixels = true;
-                            break;
-                        }
+                        hasTransparentPixels = true;
+                        break;
                     }
                 }
 
-                for (int y = 0; y < output.Height; y++)
+                for (int i = 0; i + 3 < outBytes.Length; i += 4)
                 {
-                    for (int x = 0; x < output.Width; x++)
+                    byte b = outBytes[i];
+                    byte g = outBytes[i + 1];
+                    byte r = outBytes[i + 2];
+                    byte a = outBytes[i + 3];
+
+                    if (a > 10)
                     {
-                        var px = output.GetPixel(x, y);
-                        if (px.Alpha > 10)
+                        byte maskA;
+                        if (hasTransparentPixels)
                         {
-                            byte maskA;
-                            if (hasTransparentPixels)
-                            {
-                                maskA = px.Alpha;
-                            }
-                            else
-                            {
-                                float lum = (0.299f * px.Red + 0.587f * px.Green + 0.114f * px.Blue) / 255f;
-                                maskA = lum > 0.92f ? (byte)0 : (byte)255;
-                            }
-                            output.SetPixel(x, y, new SKColor(255, 255, 255, maskA));
+                            maskA = a;
                         }
                         else
                         {
-                            output.SetPixel(x, y, SKColors.Transparent);
+                            float lum = (0.299f * r + 0.587f * g + 0.114f * b) / 255f;
+                            maskA = lum > 0.92f ? (byte)0 : (byte)255;
                         }
+                        // Premultiplied white (R=G=B=maskA, A=maskA)
+                        outBytes[i] = maskA;
+                        outBytes[i + 1] = maskA;
+                        outBytes[i + 2] = maskA;
+                        outBytes[i + 3] = maskA;
+                    }
+                    else
+                    {
+                        outBytes[i] = 0;
+                        outBytes[i + 1] = 0;
+                        outBytes[i + 2] = 0;
+                        outBytes[i + 3] = 0;
                     }
                 }
+            }
+
+            if (!HasVisiblePixels(output))
+            {
+                output.Dispose();
+                return null;
             }
 
             return output;
@@ -351,8 +451,6 @@ public static class CustomStampStore
             list.Remove(match);
             _cachedList = list;
 
-            // Keep cached SKBitmap intact for already-placed canvas items in the current session,
-            // while removing the stamp definition & disk file so it no longer appears in the picker.
             try
             {
                 string path = GetSpritePath(match.FileName);
@@ -373,7 +471,7 @@ public static class CustomStampStore
         try
         {
             Directory.CreateDirectory(StoreDirectory);
-            string tmp = IndexPath + ".tmp";
+            string tmp = $"{IndexPath}.{Guid.NewGuid():N}.tmp";
             File.WriteAllText(tmp, JsonSerializer.Serialize(list, JsonOpts));
             File.Move(tmp, IndexPath, overwrite: true);
         }

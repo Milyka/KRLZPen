@@ -1,11 +1,13 @@
 using System.Collections.Concurrent;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Shapes;
+using System.Windows.Threading;
 using SkiaSharp;
 
 namespace KRLZPen.UI.Popovers;
@@ -130,6 +132,7 @@ internal static class PopoverUi
             Template = BuildCircleButtonTemplate(diameter * 0.5)
         };
 
+        FluentDockProps.SetIsActiveTool(btn, isActive);
         btn.Click += (_, _) => onClick();
         return btn;
     }
@@ -195,6 +198,15 @@ internal static class PopoverUi
         if (el.RenderTransform is not ScaleTransform st)
             return;
 
+        if (!PopoverAnimator.CanAnimateNow())
+        {
+            st.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+            st.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            st.ScaleX = 1.0;
+            st.ScaleY = 1.0;
+            return;
+        }
+
         var dur = new Duration(TimeSpan.FromMilliseconds(110));
         var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
         st.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(target, dur) { EasingFunction = ease });
@@ -222,6 +234,7 @@ internal static class PopoverUi
             Foreground = isActive ? TextPrimary : TextSecondary,
             Template = BuildRoundedButtonTemplate(7)
         };
+        FluentDockProps.SetIsActiveTool(btn, isActive);
         btn.Click += (_, _) => onClick();
         return btn;
     }
@@ -247,6 +260,7 @@ internal static class PopoverUi
             FontSize = 12,
             FontWeight = isActive ? FontWeights.SemiBold : FontWeights.Normal,
             Foreground = TextPrimary,
+            TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center
         };
         Grid.SetColumn(tb, 1);
@@ -261,6 +275,8 @@ internal static class PopoverUi
                 FontSize = 11,
                 FontWeight = FontWeights.Medium,
                 Foreground = isActive ? Accent : TextMuted,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                MaxWidth = 126,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(8, 0, 0, 0)
             };
@@ -283,6 +299,7 @@ internal static class PopoverUi
             Content = grid,
             Template = BuildRoundedButtonTemplate(7)
         };
+        FluentDockProps.SetIsActiveTool(btn, isActive);
         btn.Click += (_, _) => onClick();
         return btn;
     }
@@ -299,29 +316,33 @@ internal static class PopoverUi
     {
         var panel = new StackPanel { Margin = new Thickness(0, 4, 0, 2) };
 
-        var header = new DockPanel { Margin = new Thickness(2, 0, 2, 2) };
-        var lbl = new TextBlock
+        TextBlock? valText = null;
+        if (!string.IsNullOrWhiteSpace(title))
         {
-            Text = title,
-            FontFamily = FluentFont,
-            FontSize = 11,
-            FontWeight = FontWeights.Medium,
-            Foreground = TextSecondary
-        };
-        var valText = new TextBlock
-        {
-            Text = formatValue(value),
-            FontFamily = FluentFont,
-            FontSize = 11,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = TextPrimary,
-            HorizontalAlignment = HorizontalAlignment.Right
-        };
-        Typography.SetNumeralAlignment(valText, FontNumeralAlignment.Tabular);
-        DockPanel.SetDock(valText, Dock.Right);
-        header.Children.Add(valText);
-        header.Children.Add(lbl);
-        panel.Children.Add(header);
+            var header = new DockPanel { Margin = new Thickness(2, 0, 2, 2) };
+            var lbl = new TextBlock
+            {
+                Text = title,
+                FontFamily = FluentFont,
+                FontSize = 11,
+                FontWeight = FontWeights.Medium,
+                Foreground = TextSecondary
+            };
+            valText = new TextBlock
+            {
+                Text = formatValue(value),
+                FontFamily = FluentFont,
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = TextPrimary,
+                HorizontalAlignment = HorizontalAlignment.Right
+            };
+            Typography.SetNumeralAlignment(valText, FontNumeralAlignment.Tabular);
+            DockPanel.SetDock(valText, Dock.Right);
+            header.Children.Add(valText);
+            header.Children.Add(lbl);
+            panel.Children.Add(header);
+        }
 
         var slider = new Slider
         {
@@ -335,6 +356,14 @@ internal static class PopoverUi
         };
 
         bool isDragging = false;
+        void FinishDrag()
+        {
+            if (!isDragging)
+                return;
+            isDragging = false;
+            onDragCompleted?.Invoke();
+        }
+
         slider.PreviewMouseLeftButtonDown += (_, _) =>
         {
             if (!isDragging)
@@ -342,27 +371,23 @@ internal static class PopoverUi
                 isDragging = true;
                 onDragStarted?.Invoke();
             }
-        };
-        slider.PreviewMouseLeftButtonUp += (_, _) =>
-        {
-            if (isDragging)
+            slider.Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
             {
-                isDragging = false;
-                onDragCompleted?.Invoke();
-            }
+                if (isDragging && Mouse.LeftButton == MouseButtonState.Released)
+                    FinishDrag();
+            });
         };
-        slider.LostMouseCapture += (_, _) =>
-        {
-            if (isDragging)
-            {
-                isDragging = false;
-                onDragCompleted?.Invoke();
-            }
-        };
+        slider.PreviewMouseLeftButtonUp += (_, _) => FinishDrag();
+        slider.LostMouseCapture += (_, _) => FinishDrag();
+        slider.AddHandler(Thumb.DragCompletedEvent, new DragCompletedEventHandler((_, _) => FinishDrag()));
+        slider.Unloaded += (_, _) => FinishDrag();
         slider.ValueChanged += (_, e) =>
         {
-            valText.Text = formatValue(e.NewValue);
+            if (valText is not null)
+                valText.Text = formatValue(e.NewValue);
             onValueChanged(e.NewValue);
+            if (isDragging && Mouse.Captured is null && Mouse.LeftButton == MouseButtonState.Released)
+                FinishDrag();
         };
         panel.Children.Add(slider);
 
@@ -395,10 +420,18 @@ internal static class PopoverUi
 
             var template = new ControlTemplate(typeof(Button)) { VisualTree = border };
 
-            var hoverTrigger = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
-            hoverTrigger.Setters.Add(new Setter(Border.BackgroundProperty, new DynamicResourceExtension("FluentControlHover"), "Bd"));
-            hoverTrigger.Setters.Add(new Setter(Border.BorderBrushProperty, new DynamicResourceExtension("FluentAccentBorder"), "Bd"));
-            template.Triggers.Add(hoverTrigger);
+            var inactiveHover = new MultiTrigger();
+            inactiveHover.Conditions.Add(new Condition(UIElement.IsMouseOverProperty, true));
+            inactiveHover.Conditions.Add(new Condition(FluentDockProps.IsActiveToolProperty, false));
+            inactiveHover.Setters.Add(new Setter(Border.BackgroundProperty, new DynamicResourceExtension("FluentControlHover"), "Bd"));
+            inactiveHover.Setters.Add(new Setter(Border.BorderBrushProperty, new DynamicResourceExtension("FluentAccentBorder"), "Bd"));
+            template.Triggers.Add(inactiveHover);
+
+            var activeHover = new MultiTrigger();
+            activeHover.Conditions.Add(new Condition(UIElement.IsMouseOverProperty, true));
+            activeHover.Conditions.Add(new Condition(FluentDockProps.IsActiveToolProperty, true));
+            activeHover.Setters.Add(new Setter(Border.BorderBrushProperty, new DynamicResourceExtension("FluentAccent"), "Bd"));
+            template.Triggers.Add(activeHover);
 
             var pressTrigger = new Trigger { Property = Button.IsPressedProperty, Value = true };
             pressTrigger.Setters.Add(new Setter(Border.BackgroundProperty, new DynamicResourceExtension("FluentControlPressed"), "Bd"));
@@ -469,9 +502,17 @@ internal static class PopoverUi
             border.AppendChild(presenter);
 
             var template = new ControlTemplate(typeof(Button)) { VisualTree = border };
-            var hoverTrigger = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
-            hoverTrigger.Setters.Add(new Setter(Border.BackgroundProperty, new DynamicResourceExtension("FluentControlHover"), "Bd"));
-            template.Triggers.Add(hoverTrigger);
+            var inactiveHover = new MultiTrigger();
+            inactiveHover.Conditions.Add(new Condition(UIElement.IsMouseOverProperty, true));
+            inactiveHover.Conditions.Add(new Condition(FluentDockProps.IsActiveToolProperty, false));
+            inactiveHover.Setters.Add(new Setter(Border.BackgroundProperty, new DynamicResourceExtension("FluentControlHover"), "Bd"));
+            template.Triggers.Add(inactiveHover);
+
+            var activeHover = new MultiTrigger();
+            activeHover.Conditions.Add(new Condition(UIElement.IsMouseOverProperty, true));
+            activeHover.Conditions.Add(new Condition(FluentDockProps.IsActiveToolProperty, true));
+            activeHover.Setters.Add(new Setter(Border.BorderBrushProperty, new DynamicResourceExtension("FluentAccent"), "Bd"));
+            template.Triggers.Add(activeHover);
 
             var pressTrigger = new Trigger { Property = Button.IsPressedProperty, Value = true };
             pressTrigger.Setters.Add(new Setter(Border.BackgroundProperty, new DynamicResourceExtension("FluentControlPressed"), "Bd"));

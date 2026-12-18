@@ -15,6 +15,21 @@ public sealed class CanvasRenderer
     private static readonly SKColor HandleHalo = new(0x00, 0x00, 0x00, 115);
     private static readonly SKColor EraserDanger = new(0xFF, 0x5F, 0x6D);
 
+    // Static cached Skia blur filters & dash effects eliminate per-frame native handle churn at 60+ FPS
+    private static readonly SKMaskFilter CachedHandleHaloBlur = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 2.2f);
+    private static readonly SKMaskFilter CachedTextDropBlur = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 2.5f);
+    private static readonly SKMaskFilter CachedHoldSnapBlur = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 3.0f);
+    private static readonly SKMaskFilter CachedCardShadowBlur = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 5.0f);
+    private static readonly SKMaskFilter CachedEraserGlowBlur = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 7.0f);
+    private static readonly SKMaskFilter CachedLaserOuterBlur = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 7.0f);
+    private static readonly SKMaskFilter CachedLaserHeadBlur = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 9.0f);
+    private static readonly SKMaskFilter CachedLoupeBlur = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 10.0f);
+    private static readonly SKMaskFilter CachedMagnifierBlur = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 14.0f);
+
+    private static readonly SKPathEffect CachedDash4_4 = SKPathEffect.CreateDash([4f, 4f], 0f);
+    private static readonly SKPathEffect CachedDash5_4 = SKPathEffect.CreateDash([5f, 4f], 0f);
+    private static readonly SKPathEffect CachedDash6_4 = SKPathEffect.CreateDash([6f, 4f], 0f);
+
     public void RenderScene(
         SKCanvas canvas,
         float logicalWidth,
@@ -92,7 +107,7 @@ public sealed class CanvasRenderer
             zoomCaptureBitmap.Handle != IntPtr.Zero && !zoomCaptureBitmap.IsNull &&
             zoomCaptureBitmap.Width > 0 && zoomCaptureBitmap.Height > 0)
         {
-            DrawMagnifierLens(canvas, layers, previewItem, cursorLogical, zoomCaptureBitmap, zoomFactor, backdropMode);
+            DrawMagnifierLens(canvas, logicalWidth, logicalHeight, layers, previewItem, cursorLogical, zoomCaptureBitmap, zoomFactor, backdropMode);
         }
 
         if (isEyedropperActive)
@@ -778,13 +793,12 @@ public sealed class CanvasRenderer
     private static void DrawGeometricShape(SKCanvas canvas, GeometricShapeItem shape)
     {
         var r = shape.Rect.Standardized;
-        if (r.Width < 1f && r.Height < 1f)
+        if (r.Width < 1f || r.Height < 1f)
             return;
-
-        var path = shape.GetCachedPath();
 
         if (shape.FillStyle != ShapeFillStyle.NoFill)
         {
+            var fillPath = shape.GetCachedFillPath();
             byte fillAlpha = shape.FillStyle == ShapeFillStyle.SolidFill
                 ? shape.Opacity
                 : (byte)Math.Clamp((int)(shape.Opacity * 0.34f), 24, 185);
@@ -794,11 +808,31 @@ public sealed class CanvasRenderer
                 Style = SKPaintStyle.Fill,
                 Color = shape.FillColor.WithAlpha(fillAlpha)
             };
-            canvas.DrawPath(path, fillPaint);
+            canvas.DrawPath(fillPath, fillPaint);
+
+            // When filled with NoOutline, preserve interior symbols (CheckBadge checkmark, FlowDatabase rim, WarningTriangle '!', etc.)
+            if (shape.OutlineStyle == ShapeOutlineStyle.NoOutline)
+            {
+                using var detailPath = ShapeGeometryBuilder.BuildInteriorDetailPath(shape.Kind, r);
+                if (detailPath is not null)
+                {
+                    using var detailPaint = new SKPaint
+                    {
+                        IsAntialias = true,
+                        Style = SKPaintStyle.Stroke,
+                        StrokeWidth = Math.Max(1.6f, shape.StrokeWidth),
+                        StrokeJoin = SKStrokeJoin.Round,
+                        StrokeCap = SKStrokeCap.Round,
+                        Color = ContrastTextFor(shape.FillColor, fillAlpha)
+                    };
+                    canvas.DrawPath(detailPath, detailPaint);
+                }
+            }
         }
 
         if (shape.OutlineStyle != ShapeOutlineStyle.NoOutline)
         {
+            var path = shape.GetCachedPath();
             float w = Math.Max(0.75f, shape.StrokeWidth);
             using var dashEffect = CreateDashEffect(shape.OutlineStyle, w);
 
@@ -836,7 +870,7 @@ public sealed class CanvasRenderer
         if (vp.Points.Count == 0)
             return;
 
-        using var path = vp.BuildPath();
+        var path = vp.GetCachedPath();
 
         if (vp.IsClosed && vp.FillStyle != ShapeFillStyle.NoFill)
         {
@@ -856,11 +890,12 @@ public sealed class CanvasRenderer
             return;
 
         float w = Math.Max(0.5f, vp.StrokeWidth);
+        float flow = Math.Clamp(vp.Flow, 0.15f, 1.0f);
         using var dashEffect = CreateDashEffect(vp.OutlineStyle, w);
 
         if (vp.SourceBrush == BrushKind.Marker)
         {
-            byte alpha = (byte)Math.Clamp((int)(vp.Opacity * 0.42f), 20, 175);
+            byte alpha = (byte)Math.Clamp((int)(vp.Opacity * 0.44f * flow), 20, 185);
             using var markerPaint = new SKPaint
             {
                 IsAntialias = true,
@@ -877,7 +912,7 @@ public sealed class CanvasRenderer
 
         if (vp.SourceBrush == BrushKind.SketchPencil)
         {
-            using var shader = InkRibbonBuilder.CreateGraphiteShader(vp.EffectiveColor, PencilLeadHardness.HB, 0.55f);
+            using var shader = InkRibbonBuilder.CreateGraphiteShader(vp.EffectiveColor, vp.LeadHardness, vp.GrainIntensity);
             using var sketchPaint = new SKPaint
             {
                 IsAntialias = true,
@@ -894,7 +929,7 @@ public sealed class CanvasRenderer
 
         if (vp.SourceBrush == BrushKind.Crayon)
         {
-            using var shader = InkRibbonBuilder.CreateGrainColorShader(vp.EffectiveColor, isCrayon: true);
+            using var shader = InkRibbonBuilder.CreateGrainColorShader(vp.EffectiveColor, isCrayon: vp.Texture >= 0.42f);
             using var crayonPaint = new SKPaint
             {
                 IsAntialias = true,
@@ -906,6 +941,83 @@ public sealed class CanvasRenderer
                 PathEffect = dashEffect
             };
             canvas.DrawPath(path, crayonPaint);
+            return;
+        }
+
+        if (vp.SourceBrush == BrushKind.Airbrush)
+        {
+            float soft = Math.Clamp(vp.Softness, 0.15f, 1.0f);
+            using var outerBlur = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, Math.Max(0.6f, w * (0.18f + 0.42f * soft)));
+            using var outerPaint = new SKPaint
+            {
+                IsAntialias = true,
+                Style = SKPaintStyle.Stroke,
+                StrokeWidth = w * (0.85f + 0.35f * soft),
+                StrokeCap = SKStrokeCap.Round,
+                StrokeJoin = SKStrokeJoin.Round,
+                Color = vp.Color.WithAlpha((byte)(vp.Opacity * 0.42f * flow)),
+                MaskFilter = outerBlur,
+                PathEffect = dashEffect
+            };
+            canvas.DrawPath(path, outerPaint);
+
+            using var coreBlur = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, Math.Max(0.35f, w * (0.08f + 0.18f * soft)));
+            using var corePaint = new SKPaint
+            {
+                IsAntialias = true,
+                Style = SKPaintStyle.Stroke,
+                StrokeWidth = w * 0.55f,
+                StrokeCap = SKStrokeCap.Round,
+                StrokeJoin = SKStrokeJoin.Round,
+                Color = vp.Color.WithAlpha((byte)(vp.Opacity * 0.78f * flow)),
+                MaskFilter = coreBlur,
+                PathEffect = dashEffect
+            };
+            canvas.DrawPath(path, corePaint);
+            return;
+        }
+
+        if (vp.SourceBrush == BrushKind.WatercolorBrush)
+        {
+            float soft = Math.Clamp(vp.Softness, 0.15f, 1.0f);
+            SKColor edgeColor = ColorPaletteData.Blend(vp.Color, SKColors.Black, 0.18f);
+            using var washBlur = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, Math.Max(0.5f, w * (0.08f + 0.18f * soft)));
+            using var washPaint = new SKPaint
+            {
+                IsAntialias = true,
+                Style = SKPaintStyle.Stroke,
+                StrokeWidth = w * (0.92f + 0.18f * soft),
+                StrokeCap = SKStrokeCap.Round,
+                StrokeJoin = SKStrokeJoin.Round,
+                Color = vp.Color.WithAlpha((byte)(vp.Opacity * 0.30f * flow)),
+                MaskFilter = washBlur,
+                PathEffect = dashEffect
+            };
+            canvas.DrawPath(path, washPaint);
+
+            using var poolPaint = new SKPaint
+            {
+                IsAntialias = true,
+                Style = SKPaintStyle.Stroke,
+                StrokeWidth = w * 1.04f,
+                StrokeCap = SKStrokeCap.Round,
+                StrokeJoin = SKStrokeJoin.Round,
+                Color = edgeColor.WithAlpha((byte)(vp.Opacity * 0.14f * flow)),
+                PathEffect = dashEffect
+            };
+            canvas.DrawPath(path, poolPaint);
+
+            using var innerPaint = new SKPaint
+            {
+                IsAntialias = true,
+                Style = SKPaintStyle.Stroke,
+                StrokeWidth = w * 0.62f,
+                StrokeCap = SKStrokeCap.Round,
+                StrokeJoin = SKStrokeJoin.Round,
+                Color = vp.Color.WithAlpha((byte)(vp.Opacity * 0.24f * flow)),
+                PathEffect = dashEffect
+            };
+            canvas.DrawPath(path, innerPaint);
             return;
         }
 
@@ -1035,11 +1147,12 @@ public sealed class CanvasRenderer
                     tail.LineTo(tx - 8f, bounds.Bottom);
                     tail.LineTo(tx + 12f, bodyBounds.Bottom - 1f);
                     tail.Close();
-                    using var merged = sp.Op(tail, SKPathOp.Union) ?? sp;
+                    using var merged = sp.Op(tail, SKPathOp.Union);
+                    var targetPath = merged ?? sp;
                     using var bg = new SKPaint { IsAntialias = true, Color = new SKColor(0x14, 0x16, 0x1C, bgAlpha > 0 ? bgAlpha : item.Opacity) };
-                    canvas.DrawPath(merged, bg);
+                    canvas.DrawPath(targetPath, bg);
                     using var rim = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 1.5f, Color = item.EffectiveColor };
-                    canvas.DrawPath(merged, rim);
+                    canvas.DrawPath(targetPath, rim);
                 }
                 break;
 
@@ -1121,8 +1234,7 @@ public sealed class CanvasRenderer
             // Drop shadow on text (for unboxed/title presets or when enabled)
             if (item.DropShadow && item.Preset is TextStylePreset.Plain or TextStylePreset.BoldVideoTitle or TextStylePreset.MarkerHighlight)
             {
-                using var dsBlur = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 2.5f);
-                using var dsPaint = new SKPaint { IsAntialias = true, Color = new SKColor(0, 0, 0, (byte)(item.Opacity * 0.65f)), MaskFilter = dsBlur };
+                using var dsPaint = new SKPaint { IsAntialias = true, Color = new SKColor(0, 0, 0, (byte)(item.Opacity * 0.65f)), MaskFilter = CachedTextDropBlur };
                 DrawTrackedString(canvas, line, drawX + 1.5f, y + 2f, font, dsPaint, item.LetterSpacing);
             }
 
@@ -1170,26 +1282,28 @@ public sealed class CanvasRenderer
             return;
         }
 
+        // Zero-Substring glyph positioning via SKTextBlobBuilder (draws tracked line in a single Skia call)
         float cx = x;
         for (int i = 0; i < line.Length; )
         {
             int len = (char.IsHighSurrogate(line[i]) && i + 1 < line.Length && char.IsLowSurrogate(line[i + 1])) ? 2 : 1;
-            string ch = line.Substring(i, len);
-            canvas.DrawText(ch, cx, y, font, paint);
-            cx += font.MeasureText(ch) + letterSpacing;
+            ReadOnlySpan<char> slice = line.AsSpan(i, len);
+            using var blob = SKTextBlob.Create(slice, font);
+            if (blob is not null)
+                canvas.DrawText(blob, cx, y, paint);
+            cx += font.MeasureText(slice) + letterSpacing;
             i += len;
         }
     }
 
     private static void DrawCardShadow(SKCanvas canvas, SKRect rect, float radius, byte opacity)
     {
-        using var blur = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 5f);
         using var shadowPaint = new SKPaint
         {
             IsAntialias = true,
             Style = SKPaintStyle.Fill,
             Color = new SKColor(0, 0, 0, (byte)(opacity * 0.42f)),
-            MaskFilter = blur
+            MaskFilter = CachedCardShadowBlur
         };
         canvas.DrawRoundRect(new SKRect(rect.Left, rect.Top + 2f, rect.Right, rect.Bottom + 2f), radius, radius, shadowPaint);
     }
@@ -1211,12 +1325,10 @@ public sealed class CanvasRenderer
         if (r.Width < 2f || r.Height < 2f)
             return;
 
-        var bmp = Core.Persistence.CustomStampStore.LoadBitmap(item.StampId);
-        if (bmp is null || bmp.Handle == IntPtr.Zero || bmp.IsNull)
+        var img = Core.Persistence.CustomStampStore.LoadImage(item.StampId);
+        if (img is null || img.Handle == IntPtr.Zero)
             return;
 
-        using var pix = bmp.PeekPixels();
-        using var img = pix is not null ? SKImage.FromPixels(pix) : SKImage.FromBitmap(bmp);
         var sampling = item.IsPixelArt
             ? new SKSamplingOptions(SKFilterMode.Nearest)
             : new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear);
@@ -1283,20 +1395,14 @@ public sealed class CanvasRenderer
                 }
             }
         }
-        else if (redact.RedactedBitmap is not null &&
-                 redact.RedactedBitmap.Handle != IntPtr.Zero &&
-                 !redact.RedactedBitmap.IsNull &&
-                 redact.RedactedBitmap.Width > 0 &&
-                 redact.RedactedBitmap.Height > 0)
+        else if (redact.GetCachedRedactedImage() is { } cachedImg && cachedImg.Handle != IntPtr.Zero)
         {
             bool isBlur = redact.Mode == RedactMode.FrostedBlur ||
                           (redact.Mode == RedactMode.FreehandBrush && redact.FreehandEffect == RedactFreehandEffect.FrostedBlur);
-            using var pix = redact.RedactedBitmap.PeekPixels();
-            using var img = pix is not null ? SKImage.FromPixels(pix) : SKImage.FromBitmap(redact.RedactedBitmap);
             var sampling = isBlur
                 ? new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None)
                 : new SKSamplingOptions(SKFilterMode.Nearest);
-            canvas.DrawImage(img, r, sampling);
+            canvas.DrawImage(cachedImg, r, sampling);
         }
         else
         {
@@ -1422,7 +1528,6 @@ public sealed class CanvasRenderer
 
         SKColor accent = SelectionAccent;
 
-        using var glowBlur = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 3.0f);
         using var glowPaint = new SKPaint
         {
             IsAntialias = true,
@@ -1430,7 +1535,7 @@ public sealed class CanvasRenderer
             StrokeWidth = 3.8f,
             StrokeCap = SKStrokeCap.Round,
             Color = accent.WithAlpha(165),
-            MaskFilter = glowBlur
+            MaskFilter = CachedHoldSnapBlur
         };
         canvas.DrawPath(arcPath, glowPaint);
 
@@ -1458,14 +1563,13 @@ public sealed class CanvasRenderer
             canvas.Translate(-c.X, -c.Y);
         }
 
-        using var glowBlur = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 7f);
         using var glowPaint = new SKPaint
         {
             IsAntialias = true,
             Style = SKPaintStyle.Stroke,
             StrokeWidth = 5.5f,
             Color = EraserDanger.WithAlpha(185),
-            MaskFilter = glowBlur
+            MaskFilter = CachedEraserGlowBlur
         };
         canvas.DrawRoundRect(box, 6f, 6f, glowPaint);
 
@@ -1477,14 +1581,13 @@ public sealed class CanvasRenderer
         };
         canvas.DrawRoundRect(box, 6f, 6f, fillTint);
 
-        using var dash = SKPathEffect.CreateDash([6f, 4f], 0f);
         using var borderPaint = new SKPaint
         {
             IsAntialias = true,
             Style = SKPaintStyle.Stroke,
             StrokeWidth = 1.8f,
             Color = EraserDanger,
-            PathEffect = dash
+            PathEffect = CachedDash6_4
         };
         canvas.DrawRoundRect(box, 6f, 6f, borderPaint);
         canvas.Restore();
@@ -1524,14 +1627,13 @@ public sealed class CanvasRenderer
                 canvas.Translate(-c.X, -c.Y);
             }
 
-            using var dash = SKPathEffect.CreateDash([5f, 4f], 0f);
             using var guideShadow = new SKPaint
             {
                 IsAntialias = true,
                 Style = SKPaintStyle.Stroke,
                 StrokeWidth = 2.6f,
                 Color = HandleHalo,
-                PathEffect = dash
+                PathEffect = CachedDash5_4
             };
             using var guidePaint = new SKPaint
             {
@@ -1539,7 +1641,7 @@ public sealed class CanvasRenderer
                 Style = SKPaintStyle.Stroke,
                 StrokeWidth = 1.4f,
                 Color = SelectionAccent,
-                PathEffect = dash
+                PathEffect = CachedDash5_4
             };
             if (line.UsesControlPoint)
             {
@@ -1568,14 +1670,13 @@ public sealed class CanvasRenderer
             return;
         }
 
-        using var boxDash = SKPathEffect.CreateDash([5f, 4f], 0f);
         using var boxHalo = new SKPaint
         {
             IsAntialias = true,
             Style = SKPaintStyle.Stroke,
             StrokeWidth = 2.6f,
             Color = HandleHalo,
-            PathEffect = boxDash
+            PathEffect = CachedDash5_4
         };
         using var boxPaint = new SKPaint
         {
@@ -1583,7 +1684,7 @@ public sealed class CanvasRenderer
             Style = SKPaintStyle.Stroke,
             StrokeWidth = 1.4f,
             Color = SelectionAccent,
-            PathEffect = boxDash
+            PathEffect = CachedDash5_4
         };
         canvas.DrawRoundRect(box, 5f, 5f, boxHalo);
         canvas.DrawRoundRect(box, 5f, 5f, boxPaint);
@@ -1617,14 +1718,13 @@ public sealed class CanvasRenderer
                 StrokeWidth = 3.2f,
                 Color = HandleHalo
             };
-            using var ringDash = SKPathEffect.CreateDash([6f, 4f], 0f);
             using var ringPaint = new SKPaint
             {
                 IsAntialias = true,
                 Style = SKPaintStyle.Stroke,
                 StrokeWidth = 1.6f,
                 Color = SelectionAccent.WithAlpha(220),
-                PathEffect = ringDash
+                PathEffect = CachedDash6_4
             };
             canvas.DrawCircle(center, axisLen, ringHalo);
             canvas.DrawCircle(center, axisLen, ringPaint);
@@ -1724,14 +1824,13 @@ public sealed class CanvasRenderer
 
     private static void DrawRotationGuideAndDegreePill(SKCanvas canvas, SKPoint pivot, SKPoint cursor, double rotationDegrees)
     {
-        using var dash = SKPathEffect.CreateDash([4f, 4f], 0f);
         using var lineHalo = new SKPaint
         {
             IsAntialias = true,
             Style = SKPaintStyle.Stroke,
             StrokeWidth = 2.8f,
             Color = new SKColor(0, 0, 0, 130),
-            PathEffect = dash
+            PathEffect = CachedDash4_4
         };
         using var linePaint = new SKPaint
         {
@@ -1739,7 +1838,7 @@ public sealed class CanvasRenderer
             Style = SKPaintStyle.Stroke,
             StrokeWidth = 1.4f,
             Color = SelectionAccent,
-            PathEffect = dash
+            PathEffect = CachedDash4_4
         };
         canvas.DrawLine(pivot, cursor, lineHalo);
         canvas.DrawLine(pivot, cursor, linePaint);
@@ -1808,13 +1907,12 @@ public sealed class CanvasRenderer
     /// </summary>
     private static void DrawFluentHandle(SKCanvas canvas, SKPoint center, float radius, SKColor fillColor, SKColor strokeColor)
     {
-        using var haloBlur = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 2.2f);
         using var halo = new SKPaint
         {
             IsAntialias = true,
             Style = SKPaintStyle.Fill,
             Color = new SKColor(0, 0, 0, 125),
-            MaskFilter = haloBlur
+            MaskFilter = CachedHandleHaloBlur
         };
         canvas.DrawCircle(center.X, center.Y + 0.8f, radius + 1.5f, halo);
 
@@ -1838,8 +1936,7 @@ public sealed class CanvasRenderer
         var center = new SKPoint(cursor.X + offsetX, cursor.Y + offsetY);
         var lensRect = new SKRect(center.X - radius, center.Y - radius, center.X + radius, center.Y + radius);
 
-        using var blur = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 10f);
-        using var shadow = new SKPaint { IsAntialias = true, Color = new SKColor(0, 0, 0, 155), MaskFilter = blur };
+        using var shadow = new SKPaint { IsAntialias = true, Color = new SKColor(0, 0, 0, 155), MaskFilter = CachedLoupeBlur };
         canvas.DrawCircle(center.X, center.Y + 3f, radius, shadow);
 
         canvas.Save();
@@ -1852,7 +1949,8 @@ public sealed class CanvasRenderer
 
         if (bmp is not null && bmp.Handle != IntPtr.Zero && !bmp.IsNull && bmp.Width > 0 && bmp.Height > 0)
         {
-            using var img = SKImage.FromBitmap(bmp);
+            using var pix = bmp.PeekPixels();
+            using var img = pix is not null ? SKImage.FromPixels(pix) : SKImage.FromBitmap(bmp);
             canvas.DrawImage(img, lensRect, new SKSamplingOptions(SKFilterMode.Nearest));
         }
 
@@ -1891,8 +1989,7 @@ public sealed class CanvasRenderer
         if (samples.Count == 0)
             return;
 
-        using var outerBlur = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 7f);
-        using var outerPaint = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeCap = SKStrokeCap.Round, StrokeJoin = SKStrokeJoin.Round, MaskFilter = outerBlur };
+        using var outerPaint = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeCap = SKStrokeCap.Round, StrokeJoin = SKStrokeJoin.Round, MaskFilter = CachedLaserOuterBlur };
         using var midPaint = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeCap = SKStrokeCap.Round, StrokeJoin = SKStrokeJoin.Round };
         using var corePaint = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeCap = SKStrokeCap.Round, StrokeJoin = SKStrokeJoin.Round };
 
@@ -1926,8 +2023,7 @@ public sealed class CanvasRenderer
         {
             float life = 1f - (float)(headAge / LaserLifetimeSeconds);
             float eased = life * life;
-            using var headBlur = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 9f);
-            using var headGlow = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Fill, Color = new SKColor(0xFF, 0x2A, 0x54, (byte)(eased * 210f)), MaskFilter = headBlur };
+            using var headGlow = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Fill, Color = new SKColor(0xFF, 0x2A, 0x54, (byte)(eased * 210f)), MaskFilter = CachedLaserHeadBlur };
             canvas.DrawCircle(head.X, head.Y, 9f * life + 3f, headGlow);
 
             using var headCore = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Fill, Color = new SKColor(0xFF, 0xFF, 0xFF, (byte)(eased * 255f)) };
@@ -1950,6 +2046,8 @@ public sealed class CanvasRenderer
 
     private void DrawMagnifierLens(
         SKCanvas canvas,
+        float logicalWidth,
+        float logicalHeight,
         IReadOnlyList<LayerData> layers,
         CanvasItem? previewItem,
         SKPoint cursorLogical,
@@ -1958,33 +2056,120 @@ public sealed class CanvasRenderer
         CanvasBackdropMode backdropMode)
     {
         const float lensRadius = 118f;
-        var lensRect = new SKRect(cursorLogical.X - lensRadius, cursorLogical.Y - lensRadius, cursorLogical.X + lensRadius, cursorLogical.Y + lensRadius);
+        float safeZoom = Math.Clamp(zoomFactor, 1.5f, 6f);
+        float captureHalf = lensRadius / safeZoom;
 
-        using var blur = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 14f);
-        using var shadowPaint = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Fill, Color = new SKColor(0, 0, 0, 150), MaskFilter = blur };
-        canvas.DrawCircle(cursorLogical.X, cursorLogical.Y + 4f, lensRadius, shadowPaint);
+        // 1. Crisp target reticle around the exact captured cursor region (strictly outside capture square -> zero recursion)
+        float retHalf = captureHalf + 5f;
+        var targetRect = new SKRect(
+            cursorLogical.X - retHalf,
+            cursorLogical.Y - retHalf,
+            cursorLogical.X + retHalf,
+            cursorLogical.Y + retHalf);
+        using var targetShadow = new SKPaint
+        {
+            IsAntialias = true,
+            Style = SKPaintStyle.Stroke,
+            StrokeWidth = 2.6f,
+            Color = new SKColor(0, 0, 0, 155)
+        };
+        using var targetRim = new SKPaint
+        {
+            IsAntialias = true,
+            Style = SKPaintStyle.Stroke,
+            StrokeWidth = 1.4f,
+            Color = SelectionAccent
+        };
+        canvas.DrawRoundRect(targetRect, 6f, 6f, targetShadow);
+        canvas.DrawRoundRect(targetRect, 6f, 6f, targetRim);
+
+        // 2. Place callout magnifier loupe beside cursor so loupe & shadow never overlap the capture patch
+        //    (keeps OverlayWindow at WDA_NONE so OBS/Zoom/Discord see both redactions and the live magnifier!)
+        float minGap = captureHalf + lensRadius + 24f;
+        bool fitsRight = cursorLogical.X + minGap + lensRadius + 10f <= logicalWidth;
+        bool fitsLeft = cursorLogical.X - minGap - lensRadius - 10f >= 0f;
+        bool placeLeft = !fitsRight && (fitsLeft || cursorLogical.X > logicalWidth * 0.5f);
+
+        float loupeX = placeLeft ? cursorLogical.X - minGap : cursorLogical.X + minGap;
+        loupeX = Math.Clamp(loupeX, lensRadius + 10f, Math.Max(lensRadius + 10f, logicalWidth - lensRadius - 10f));
+        float loupeY = Math.Clamp(cursorLogical.Y, lensRadius + 10f, Math.Max(lensRadius + 10f, logicalHeight - lensRadius - 10f));
+
+        // Fallback vertical separation on ultra-narrow viewports where horizontal clamping pulls loupe closer
+        if (MathF.Abs(loupeX - cursorLogical.X) < captureHalf + lensRadius + 14f)
+        {
+            bool placeAbove = cursorLogical.Y > logicalHeight * 0.5f;
+            loupeY = placeAbove ? cursorLogical.Y - minGap : cursorLogical.Y + minGap;
+            loupeY = Math.Clamp(loupeY, lensRadius + 10f, Math.Max(lensRadius + 10f, logicalHeight - lensRadius - 10f));
+        }
+
+        var loupeCenter = new SKPoint(loupeX, loupeY);
+        var lensRect = new SKRect(loupeCenter.X - lensRadius, loupeCenter.Y - lensRadius, loupeCenter.X + lensRadius, loupeCenter.Y + lensRadius);
+
+        // Subtle connecting leader stem from target reticle edge to loupe rim
+        float dirX = loupeCenter.X - cursorLogical.X;
+        float dirY = loupeCenter.Y - cursorLogical.Y;
+        float dirLen = MathF.Sqrt(dirX * dirX + dirY * dirY);
+        if (dirLen > captureHalf + lensRadius + 8f)
+        {
+            float ux = dirX / dirLen;
+            float uy = dirY / dirLen;
+            float boxExit = (retHalf + 2f) / MathF.Max(0.7071f, MathF.Max(MathF.Abs(ux), MathF.Abs(uy)));
+            var stemStart = new SKPoint(cursorLogical.X + ux * boxExit, cursorLogical.Y + uy * boxExit);
+            var stemEnd = new SKPoint(loupeCenter.X - ux * (lensRadius + 2f), loupeCenter.Y - uy * (lensRadius + 2f));
+            using var stemHalo = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 2.4f, Color = new SKColor(0, 0, 0, 120), PathEffect = CachedDash4_4 };
+            using var stemLine = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 1.25f, Color = new SKColor(0x60, 0xCD, 0xFF, 200), PathEffect = CachedDash4_4 };
+            canvas.DrawLine(stemStart, stemEnd, stemHalo);
+            canvas.DrawLine(stemStart, stemEnd, stemLine);
+        }
+
+        using var shadowPaint = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Fill, Color = new SKColor(0, 0, 0, 150), MaskFilter = CachedMagnifierBlur };
+        canvas.DrawCircle(loupeCenter.X, loupeCenter.Y + 4f, lensRadius, shadowPaint);
 
         canvas.Save();
         using var clipPath = new SKPath();
-        clipPath.AddCircle(cursorLogical.X, cursorLogical.Y, lensRadius);
+        clipPath.AddCircle(loupeCenter.X, loupeCenter.Y, lensRadius);
         canvas.ClipPath(clipPath, SKClipOperation.Intersect, true);
 
-        if (backdropMode == CanvasBackdropMode.Whiteboard)
+        if (backdropMode != CanvasBackdropMode.Transparent)
         {
-            using var wbPaint = new SKPaint { Color = new SKColor(0xF8, 0xF9, 0xFA) };
-            canvas.DrawRect(lensRect, wbPaint);
-        }
-        else if (backdropMode == CanvasBackdropMode.Blackboard)
-        {
-            using var bbPaint = new SKPaint { Color = new SKColor(0x14, 0x15, 0x18) };
-            canvas.DrawRect(lensRect, bbPaint);
+            var boardCol = backdropMode == CanvasBackdropMode.Whiteboard
+                ? new SKColor(0xF8, 0xF9, 0xFA)
+                : new SKColor(0x14, 0x15, 0x18);
+            using var boardPaint = new SKPaint { Color = boardCol };
+            canvas.DrawRect(lensRect, boardPaint);
+
+            canvas.Save();
+            canvas.Translate(loupeCenter.X, loupeCenter.Y);
+            canvas.Scale(safeZoom, safeZoom);
+            canvas.Translate(-cursorLogical.X, -cursorLogical.Y);
+
+            float worldHalf = captureHalf + 16f;
+            var worldLensRect = new SKRect(
+                cursorLogical.X - worldHalf,
+                cursorLogical.Y - worldHalf,
+                cursorLogical.X + worldHalf,
+                cursorLogical.Y + worldHalf);
+
+            for (int li = 0; li < layers.Count; li++)
+            {
+                if (!layers[li].IsVisible) continue;
+                var items = layers[li].Items;
+                for (int i = 0; i < items.Count; i++)
+                {
+                    if (ItemIntersectsMagnifierRect(items[i], worldLensRect))
+                        DrawItem(canvas, items[i]);
+                }
+            }
+            if (previewItem is not null && ItemIntersectsMagnifierRect(previewItem, worldLensRect))
+                DrawItem(canvas, previewItem);
+            canvas.Restore();
         }
         else
         {
             using var bgPaint = new SKPaint { Color = new SKColor(0x0B, 0x0C, 0x0F) };
             canvas.DrawRect(lensRect, bgPaint);
 
-            var sampling = zoomFactor >= 3.2f
+            var sampling = safeZoom >= 3.2f
                 ? new SKSamplingOptions(SKFilterMode.Nearest)
                 : new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None);
 
@@ -1993,56 +2178,29 @@ public sealed class CanvasRenderer
             canvas.DrawImage(img, lensRect, sampling);
         }
 
-        canvas.Save();
-        canvas.Translate(cursorLogical.X, cursorLogical.Y);
-        canvas.Scale(zoomFactor, zoomFactor);
-        canvas.Translate(-cursorLogical.X, -cursorLogical.Y);
-
-        // World-space culling rect for the magnifier lens (skip off-lens items at 60 FPS)
-        float worldHalf = lensRadius / Math.Max(1f, zoomFactor) + 16f;
-        var worldLensRect = new SKRect(
-            cursorLogical.X - worldHalf,
-            cursorLogical.Y - worldHalf,
-            cursorLogical.X + worldHalf,
-            cursorLogical.Y + worldHalf);
-
-        for (int li = 0; li < layers.Count; li++)
-        {
-            if (!layers[li].IsVisible) continue;
-            var items = layers[li].Items;
-            for (int i = 0; i < items.Count; i++)
-            {
-                if (ItemIntersectsMagnifierRect(items[i], worldLensRect))
-                    DrawItem(canvas, items[i]);
-            }
-        }
-        if (previewItem is not null && ItemIntersectsMagnifierRect(previewItem, worldLensRect))
-            DrawItem(canvas, previewItem);
-        canvas.Restore();
-
         using var crossPaint = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 1f, Color = new SKColor(255, 255, 255, 165) };
         const float gap = 4f, arm = 12f;
-        canvas.DrawLine(cursorLogical.X - arm, cursorLogical.Y, cursorLogical.X - gap, cursorLogical.Y, crossPaint);
-        canvas.DrawLine(cursorLogical.X + gap, cursorLogical.Y, cursorLogical.X + arm, cursorLogical.Y, crossPaint);
-        canvas.DrawLine(cursorLogical.X, cursorLogical.Y - arm, cursorLogical.X, cursorLogical.Y - gap, crossPaint);
-        canvas.DrawLine(cursorLogical.X, cursorLogical.Y + gap, cursorLogical.X, cursorLogical.Y + arm, crossPaint);
+        canvas.DrawLine(loupeCenter.X - arm, loupeCenter.Y, loupeCenter.X - gap, loupeCenter.Y, crossPaint);
+        canvas.DrawLine(loupeCenter.X + gap, loupeCenter.Y, loupeCenter.X + arm, loupeCenter.Y, crossPaint);
+        canvas.DrawLine(loupeCenter.X, loupeCenter.Y - arm, loupeCenter.X, loupeCenter.Y - gap, crossPaint);
+        canvas.DrawLine(loupeCenter.X, loupeCenter.Y + gap, loupeCenter.X, loupeCenter.Y + arm, crossPaint);
 
-        string zoomText = $"{zoomFactor:0.0}x";
-        var badgeRect = new SKRect(cursorLogical.X - 24f, lensRect.Bottom - 26f, cursorLogical.X + 24f, lensRect.Bottom - 8f);
+        string zoomText = $"{safeZoom:0.0}x";
+        var badgeRect = new SKRect(loupeCenter.X - 24f, lensRect.Bottom - 26f, loupeCenter.X + 24f, lensRect.Bottom - 8f);
         using var badgeBg = new SKPaint { IsAntialias = true, Color = new SKColor(0x11, 0x12, 0x15, 215) };
         canvas.DrawRoundRect(badgeRect, 6f, 6f, badgeBg);
 
         using var font = FontCache.CreateFont("Segoe UI", 10.5f, bold: true, italic: false);
         using var textPaint = new SKPaint { IsAntialias = true, Color = new SKColor(0xE4, 0xE6, 0xEB) };
         float tw = font.MeasureText(zoomText);
-        canvas.DrawText(zoomText, cursorLogical.X - tw * 0.5f, badgeRect.Bottom - 5f, font, textPaint);
+        canvas.DrawText(zoomText, loupeCenter.X - tw * 0.5f, badgeRect.Bottom - 5f, font, textPaint);
 
         canvas.Restore();
 
         using var outerRing = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 2.2f, Color = new SKColor(0x11, 0x12, 0x15, 235) };
-        canvas.DrawCircle(cursorLogical.X, cursorLogical.Y, lensRadius, outerRing);
+        canvas.DrawCircle(loupeCenter.X, loupeCenter.Y, lensRadius, outerRing);
         using var innerRing = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 1.25f, Color = new SKColor(255, 255, 255, 210) };
-        canvas.DrawCircle(cursorLogical.X, cursorLogical.Y, lensRadius - 1.2f, innerRing);
+        canvas.DrawCircle(loupeCenter.X, loupeCenter.Y, lensRadius - 1.2f, innerRing);
     }
 
     private static bool ItemIntersectsMagnifierRect(CanvasItem item, SKRect worldLensRect)
@@ -2070,8 +2228,7 @@ public sealed class CanvasRenderer
         using var dim = new SKPaint { Color = new SKColor(0, 0, 0, 115) };
         canvas.DrawPath(mask, dim);
 
-        using var dash = SKPathEffect.CreateDash([6f, 4f], 0f);
-        using var border = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 1.6f, Color = new SKColor(0x00, 0xD8, 0xFF), PathEffect = dash };
+        using var border = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 1.6f, Color = new SKColor(0x00, 0xD8, 0xFF), PathEffect = CachedDash6_4 };
         canvas.DrawRect(r, border);
 
         if (r.Width > 8 && r.Height > 8)

@@ -34,6 +34,7 @@ public static class ToolPopovers
             () =>
             {
                 state.HoldToSnapEnabled = !state.HoldToSnapEnabled;
+                onSaveSettings?.Invoke();
                 onRefreshSelf();
             },
             L.T("snap.tip"),
@@ -108,8 +109,8 @@ public static class ToolPopovers
             root.Children.Add(PopoverUi.MakeDivider(new Thickness(0, 6, 0, 4)));
             root.Children.Add(PopoverUi.CreateLabeledSlider(
                 L.T("eraser.diameter"),
-                4,
-                60,
+                6,
+                120,
                 state.AreaEraserProfile.Size,
                 v => $"{v:0} px",
                 v => state.StrokeWidth = (float)v));
@@ -170,6 +171,7 @@ public static class ToolPopovers
             Content = grid,
             Template = PopoverUi.BuildRoundedButtonTemplate(8)
         };
+        FluentDockProps.SetIsActiveTool(btn, isActive);
         btn.Click += (_, _) => onClick();
         return btn;
     }
@@ -221,7 +223,7 @@ public static class ToolPopovers
                 var thumb = CustomStampStore.LoadThumbnailWpf(cs.Id);
                 UIElement content = thumb is not null
                     ? new Image { Source = thumb, Width = 22, Height = 22, Stretch = Stretch.Uniform }
-                    : new TextBlock { Text = "★", Foreground = PopoverUi.TextPrimary };
+                    : IconFactory.MakeStrokePath("M9,2.5 L10.9,6.7 L15.5,7.2 L12,10.3 L13,14.8 L9,12.4 L5,14.8 L6,10.3 L2.5,7.2 L7.1,6.7 Z", PopoverUi.TextPrimary, 15, 1.35);
                 if (content is Image img)
                     RenderOptions.SetBitmapScalingMode(img, cs.IsPixelArt ? BitmapScalingMode.NearestNeighbor : BitmapScalingMode.HighQuality);
 
@@ -240,6 +242,7 @@ public static class ToolPopovers
                     Content = content,
                     Template = PopoverUi.BuildRoundedButtonTemplate(8)
                 };
+                FluentDockProps.SetIsActiveTool(cellBtn, active);
                 cellBtn.Click += (_, _) =>
                 {
                     state.SelectedCustomStampId = capturedId;
@@ -323,6 +326,7 @@ public static class ToolPopovers
                     Content = IconFactory.CreateShapeGeometryIcon(captured, iconBrush, 18),
                     Template = PopoverUi.BuildRoundedButtonTemplate(8)
                 };
+                FluentDockProps.SetIsActiveTool(cellBtn, active);
                 cellBtn.Click += (_, _) =>
                 {
                     onSelectTool(captured);
@@ -333,17 +337,22 @@ public static class ToolPopovers
             listPanel.Children.Add(wrap);
         }
 
+        double savedFormsOffset = state.FormsScrollOffset;
         var scroll = new ScrollViewer
         {
             MaxHeight = 240,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             Content = listPanel
         };
-        scroll.ScrollChanged += (_, e) => state.FormsScrollOffset = e.VerticalOffset;
+        scroll.ScrollChanged += (_, e) =>
+        {
+            if (scroll.IsLoaded)
+                state.FormsScrollOffset = e.VerticalOffset;
+        };
         scroll.Loaded += (_, _) =>
         {
-            if (state.FormsScrollOffset > 0)
-                scroll.ScrollToVerticalOffset(state.FormsScrollOffset);
+            if (savedFormsOffset > 0)
+                scroll.ScrollToVerticalOffset(savedFormsOffset);
         };
         root.Children.Add(scroll);
 
@@ -542,6 +551,8 @@ public static class ToolPopovers
             FontSize = 11,
             FontWeight = FontWeights.SemiBold,
             Foreground = PopoverUi.TextMuted,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            MaxWidth = 178,
             VerticalAlignment = VerticalAlignment.Center
         });
         root.Children.Add(layerHeader);
@@ -573,7 +584,7 @@ public static class ToolPopovers
                 () => { layerManager.ToggleLayerVisibility(idx); onRefreshSelf(); }));
 
             actions.Children.Add(MakeTinyLayerBtn(
-                IconFactory.CreateLockIcon(layer.IsLocked ? new SolidColorBrush(Color.FromRgb(0xFF, 0xC4, 0x00)) : PopoverUi.TextMuted, layer.IsLocked, 11),
+                IconFactory.CreateLockIcon(layer.IsLocked ? PopoverUi.MakeFrozenBrush(Color.FromRgb(0xFF, 0xC4, 0x00)) : PopoverUi.TextMuted, layer.IsLocked, 11),
                 layer.IsLocked ? L.T("pres.layer.unlock") : L.T("pres.layer.lock"),
                 () => { layerManager.ToggleLayerLock(idx); onRefreshSelf(); }));
 
@@ -601,7 +612,7 @@ public static class ToolPopovers
             var nameStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             nameStack.Children.Add(new TextBlock
             {
-                Text = layer.Name,
+                Text = layer.GetDisplayName(),
                 FontFamily = PopoverUi.FluentFont,
                 FontSize = 11.5,
                 FontWeight = isActive ? FontWeights.SemiBold : FontWeights.Normal,
@@ -836,20 +847,7 @@ public static class ToolPopovers
         var exitIcon = IconFactory.MakeStrokePath("M4.5,4.5 L13.5,13.5 M13.5,4.5 L4.5,13.5", PopoverUi.Danger, 13, 1.6);
         root.Children.Add(PopoverUi.CreateActionRowButton(L.T("settings.exit"), exitIcon, onExit));
 
-        var settingsScroll = new ScrollViewer
-        {
-            MaxHeight = 560,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-            Content = root
-        };
-        settingsScroll.ScrollChanged += (_, _) => state.SettingsScrollOffset = settingsScroll.VerticalOffset;
-        if (state.SettingsScrollOffset > 0.5)
-        {
-            double savedOffset = state.SettingsScrollOffset;
-            settingsScroll.Loaded += (_, _) => settingsScroll.ScrollToVerticalOffset(savedOffset);
-        }
-        return settingsScroll;
+        return root;
     }
 
     private static Border BuildAboutCard()
@@ -889,7 +887,7 @@ public static class ToolPopovers
         var bottomRow = new DockPanel();
         var badgeFg = report.IsOfficialBuild ? PopoverUi.GreenAccent : PopoverUi.Danger;
         var badgeBg = report.IsOfficialBuild
-            ? new SolidColorBrush(Color.FromArgb(36, 0x3D, 0xDC, 0x84))
+            ? PopoverUi.MakeFrozenBrush(Color.FromArgb(36, 0x3D, 0xDC, 0x84))
             : PopoverUi.DangerSoft;
 
         var badge = new Border
@@ -953,7 +951,7 @@ public static class ToolPopovers
 
         var trashIcon = IconFactory.MakeStrokePath("M3.5,5 L14.5,5 M6.5,5 L7,3 L11,3 L11.5,5 M5,5 L5.8,15 L12.2,15 L13,5", ShapeIconMono, 14, 1.45);
         root.Children.Add(PopoverUi.CreateActionRowButton(
-            L.F("clear.active_layer", activeLayer.Name),
+            L.F("clear.active_layer", activeLayer.GetDisplayName()),
             trashIcon,
             () =>
             {

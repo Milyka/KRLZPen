@@ -6,10 +6,13 @@ namespace KRLZPen.Core.Models;
 
 /// <summary>
 /// Represents a single Win32 global hotkey binding (modifiers + virtual key) with
-/// clean human-readable formatting and serialization.
+/// clean human-readable formatting, IME/System key unwrapping, and safety validation.
 /// </summary>
 public readonly record struct KeyBindingSpec(uint Modifiers, uint VirtualKey)
 {
+    private const uint AllValidModifiers =
+        NativeMethods.MOD_ALT | NativeMethods.MOD_CONTROL | NativeMethods.MOD_SHIFT | NativeMethods.MOD_WIN;
+
     public static readonly KeyBindingSpec Empty = new(0, 0);
     public bool IsEmpty => VirtualKey == 0;
 
@@ -30,6 +33,28 @@ public readonly record struct KeyBindingSpec(uint Modifiers, uint VirtualKey)
 
     public string ToConfigToken() => IsEmpty ? "NONE" : $"{Modifiers}:{VirtualKey}";
 
+    public static bool IsValidVirtualKeyAndModifiers(uint cleanMods, uint vk)
+    {
+        if (vk is 0 or > 0xFE)
+            return false;
+
+        // Reject IME VK_PROCESSKEY (0xE5), Escape (0x1B, reserved for context cancel), and lone modifier VKs
+        if (vk is 0xE5 or 0x1B or (>= 0x10 and <= 0x12) or 0x5B or 0x5C or (>= 0xA0 and <= 0xA5))
+            return false;
+
+        if (cleanMods == 0)
+        {
+            // Standalone (unmodified) bindings: allow F1..F11 (0x70..0x7A), F13..F24 (0x7C..0x87),
+            // Pause (0x13), ScrollLock (0x91), and Insert (0x2D). Bare F12 (0x7B) is OS-reserved by Windows.
+            bool isSafeFunctionKey = (vk is >= 0x70 and <= 0x7A) || (vk is >= 0x7C and <= 0x87);
+            bool isSafeStandaloneKey = isSafeFunctionKey || vk is 0x13 or 0x91 or 0x2D;
+            if (!isSafeStandaloneKey)
+                return false;
+        }
+
+        return true;
+    }
+
     public static bool TryParseConfigToken(string? token, out KeyBindingSpec spec)
     {
         spec = Empty;
@@ -45,25 +70,39 @@ public readonly record struct KeyBindingSpec(uint Modifiers, uint VirtualKey)
         var parts = token.Split(':');
         if (parts.Length == 2 &&
             uint.TryParse(parts[0], out uint mods) &&
-            uint.TryParse(parts[1], out uint vk) &&
-            vk is > 0 and <= 0xFE)
+            uint.TryParse(parts[1], out uint vk))
         {
-            uint cleanMods = mods & (NativeMethods.MOD_ALT | NativeMethods.MOD_CONTROL | NativeMethods.MOD_SHIFT | NativeMethods.MOD_WIN);
-            spec = new KeyBindingSpec(cleanMods, vk);
-            return true;
+            uint cleanMods = mods & AllValidModifiers;
+            if (IsValidVirtualKeyAndModifiers(cleanMods, vk))
+            {
+                spec = new KeyBindingSpec(cleanMods, vk);
+                return true;
+            }
         }
         return false;
     }
 
+    public static Key UnwrapKeyEvent(KeyEventArgs e)
+    {
+        Key key = e.Key;
+        if (key == Key.System)
+            key = e.SystemKey;
+        else if (key == Key.ImeProcessed)
+            key = e.ImeProcessedKey;
+        else if (key == Key.DeadCharProcessed)
+            key = e.DeadCharProcessedKey;
+        return key;
+    }
+
     public static KeyBindingSpec FromWpfKey(ModifierKeys modifiers, Key key)
     {
-        if (key == Key.System)
-            return Empty;
-
-        // Ignore lone modifier presses
-        if (key is Key.LeftCtrl or Key.RightCtrl or Key.LeftShift or Key.RightShift
+        // Ignore lone modifier or special wrapper presses
+        if (key is Key.System or Key.ImeProcessed or Key.DeadCharProcessed
+            or Key.LeftCtrl or Key.RightCtrl or Key.LeftShift or Key.RightShift
             or Key.LeftAlt or Key.RightAlt or Key.LWin or Key.RWin or Key.None)
+        {
             return Empty;
+        }
 
         int vk = KeyInterop.VirtualKeyFromKey(key);
         if (vk <= 0 || vk > 0xFE)
@@ -75,20 +114,16 @@ public readonly record struct KeyBindingSpec(uint Modifiers, uint VirtualKey)
         if ((modifiers & ModifierKeys.Shift) != 0) mods |= NativeMethods.MOD_SHIFT;
         if ((modifiers & ModifierKeys.Windows) != 0) mods |= NativeMethods.MOD_WIN;
 
-        // Require at least one modifier unless it's a Function key (F1..F12) or Pause/Insert/ScrollLock
-        bool isFunctionKey = vk is >= 0x70 and <= 0x7B; // F1..F12
-        bool isStandaloneSafe = isFunctionKey || vk is 0x13 /* Pause */ or 0x91 /* ScrollLock */ or 0x2D /* Insert */;
-        if (mods == 0 && !isStandaloneSafe)
-            return Empty;
-
-        return new KeyBindingSpec(mods, (uint)vk);
+        return IsValidVirtualKeyAndModifiers(mods, (uint)vk)
+            ? new KeyBindingSpec(mods, (uint)vk)
+            : Empty;
     }
 
     public static string FormatVirtualKey(uint vk)
     {
         if (vk is >= 0x30 and <= 0x39) return ((char)vk).ToString();
         if (vk is >= 0x41 and <= 0x5A) return ((char)vk).ToString();
-        if (vk is >= 0x70 and <= 0x7B) return $"F{vk - 0x6F}";
+        if (vk is >= 0x70 and <= 0x87) return $"F{vk - 0x6F}"; // F1..F24
 
         return vk switch
         {
@@ -111,6 +146,7 @@ public readonly record struct KeyBindingSpec(uint Modifiers, uint VirtualKey)
             0x21 => "PgUp",
             0x22 => "PgDn",
             0x13 => "Pause",
+            0x91 => "ScrollLock",
             0x09 => "Tab",
             0x08 => "Backspace",
             0x1B => "Esc",
@@ -174,6 +210,9 @@ public sealed class KeyBindingConfig
 
     public void SetBinding(HotkeyAction action, KeyBindingSpec spec, bool clearConflicts = true)
     {
+        if (!spec.IsEmpty && !KeyBindingSpec.IsValidVirtualKeyAndModifiers(spec.Modifiers, spec.VirtualKey))
+            return;
+
         if (clearConflicts && !spec.IsEmpty)
         {
             foreach (var key in _bindings.Keys.ToList())
@@ -214,7 +253,7 @@ public sealed class KeyBindingConfig
     }
 
     /// <summary>
-    /// Gaming-friendly preset with zero Ctrl+Shift+WASD / 1..8 collisions so crouching,
+    /// Gaming-friendly preset with zero Ctrl/Shift+WASD / 1..8 collisions so crouching,
     /// sprinting, strafing, and switching weapons in shooters/MMOs can never trigger drawing!
     /// </summary>
     public void ApplyGamingSafePreset(bool notify = true)
@@ -243,28 +282,51 @@ public sealed class KeyBindingConfig
             BindingsChanged?.Invoke();
     }
 
+    public bool MatchesGamingSafePreset()
+    {
+        var probe = new KeyBindingConfig();
+        probe.ApplyGamingSafePreset(notify: false);
+        foreach (var action in RemappableActions)
+        {
+            if (GetBinding(action) != probe.GetBinding(action))
+                return false;
+        }
+        return true;
+    }
+
+    public bool MatchesDefaultPreset()
+    {
+        var probe = CreateDefault();
+        foreach (var action in RemappableActions)
+        {
+            if (GetBinding(action) != probe.GetBinding(action))
+                return false;
+        }
+        return true;
+    }
+
     /// <summary>
     /// Returns true if this shortcut is likely to be accidentally pressed while gaming
-    /// (e.g., Ctrl+Shift + W/A/S/D/Q/E/R/F/C/Z/1..8 — crouch + sprint + movement/weapons).
+    /// (Ctrl, Shift, or Ctrl+Shift without Alt/Win combined with WASD/QERFGVZXC/Space/Tab/0..9).
     /// </summary>
     public static bool IsGamingHazard(KeyBindingSpec spec)
     {
         if (spec.IsEmpty)
             return false;
 
-        bool hasCtrlShiftOnly =
-            (spec.Modifiers & NativeMethods.MOD_CONTROL) != 0 &&
-            (spec.Modifiers & NativeMethods.MOD_SHIFT) != 0 &&
-            (spec.Modifiers & (NativeMethods.MOD_ALT | NativeMethods.MOD_WIN)) == 0;
+        if ((spec.Modifiers & (NativeMethods.MOD_ALT | NativeMethods.MOD_WIN)) != 0)
+            return false;
 
-        if (!hasCtrlShiftOnly)
+        bool hasCtrlOrShift = (spec.Modifiers & (NativeMethods.MOD_CONTROL | NativeMethods.MOD_SHIFT)) != 0;
+        if (!hasCtrlOrShift)
             return false;
 
         uint vk = spec.VirtualKey;
         return vk is 0x57 /* W */ or 0x41 /* A */ or 0x53 /* S */ or 0x44 /* D */
-            or 0x51 /* Q */ or 0x45 /* E */ or 0x52 /* R */ or 0x46 /* F */
+            or 0x51 /* Q */ or 0x45 /* E */ or 0x52 /* R */ or 0x46 /* F */ or 0x47 /* G */ or 0x56 /* V */
             or 0x43 /* C */ or 0x5A /* Z */ or 0x58 /* X */
-            or (>= 0x31 and <= 0x38); // 1..8
+            or 0x20 /* Space */ or 0x09 /* Tab */
+            or (>= 0x30 and <= 0x39); // 0..9
     }
 
     public Dictionary<string, string> ExportToMap()
@@ -272,6 +334,11 @@ public sealed class KeyBindingConfig
         var map = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var action in RemappableActions)
             map[action.ToString()] = GetBinding(action).ToConfigToken();
+
+        var sig = GetBinding(HotkeyAction.ShowAuthorSignature);
+        if (sig.IsEmpty)
+            map[HotkeyAction.ShowAuthorSignature.ToString()] = sig.ToConfigToken();
+
         return map;
     }
 
@@ -283,9 +350,18 @@ public sealed class KeyBindingConfig
             foreach (var kv in map)
             {
                 if (Enum.TryParse<HotkeyAction>(kv.Key, ignoreCase: true, out var action) &&
+                    Enum.IsDefined(action) &&
                     action != HotkeyAction.Escape &&
                     KeyBindingSpec.TryParseConfigToken(kv.Value, out var spec))
                 {
+                    if (!spec.IsEmpty)
+                    {
+                        foreach (var existingKey in _bindings.Keys.ToList())
+                        {
+                            if (existingKey != action && _bindings[existingKey] == spec)
+                                _bindings[existingKey] = KeyBindingSpec.Empty;
+                        }
+                    }
                     _bindings[action] = spec;
                 }
             }

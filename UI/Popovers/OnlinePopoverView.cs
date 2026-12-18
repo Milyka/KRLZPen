@@ -26,6 +26,10 @@ public sealed class OnlinePopoverView : Border
     private readonly Action _onRefreshToolbar;
     private readonly Action? _onGuestLobbyJoined;
 
+    private static string? s_cachedFriendsUid;
+    private static IReadOnlyList<OnlineFriend>? s_cachedFriends;
+    private static DateTime s_cachedFriendsAtUtc;
+
     private readonly StackPanel _root;
     private readonly StackPanel _asyncSection = new();
     private TextBlock? _statusText;
@@ -54,7 +58,9 @@ public sealed class OnlinePopoverView : Border
         Loaded += (_, _) =>
         {
             _isUnloaded = false;
+            _lobby.LobbyStateChanged -= OnLiveLobbyUpdated;
             _lobby.LobbyStateChanged += OnLiveLobbyUpdated;
+            _auth.SessionChanged -= OnAuthSessionChanged;
             _auth.SessionChanged += OnAuthSessionChanged;
         };
         Unloaded += (_, _) =>
@@ -64,13 +70,7 @@ public sealed class OnlinePopoverView : Border
             _auth.SessionChanged -= OnAuthSessionChanged;
         };
 
-        Child = new ScrollViewer
-        {
-            MaxHeight = 560,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-            Content = _root
-        };
+        Child = _root;
     }
 
     private string ComputeLobbySignature()
@@ -106,17 +106,18 @@ public sealed class OnlinePopoverView : Border
         if (_isUnloaded)
             return;
 
-        string sig = ComputeLobbySignature();
-        if (sig == _renderedRosterSignature)
-            return;
-        _renderedRosterSignature = sig;
         Dispatcher.BeginInvoke(() =>
         {
-            if (!_isUnloaded && IsLoaded)
-            {
-                _onRefreshToolbar();
-                _onRefreshSelf();
-            }
+            if (_isUnloaded || !IsLoaded)
+                return;
+
+            string sig = ComputeLobbySignature();
+            if (sig == _renderedRosterSignature)
+                return;
+
+            _renderedRosterSignature = sig;
+            _onRefreshToolbar();
+            _onRefreshSelf();
         });
     }
 
@@ -264,7 +265,9 @@ public sealed class OnlinePopoverView : Border
         var signOutBtn = PopoverUi.CreatePillToggle(L.T("online.signout"), false, () => SafeRunAsync(async () =>
         {
             // Disconnect cleanly BEFORE nulling the session so RTDB cleanup still has a valid token!
-            await _lobby.DisconnectAsync(deleteIfHost: false);
+            await _lobby.DisconnectAsync(deleteIfHost: _lobby.IsHost);
+            s_cachedFriends = null;
+            s_cachedFriendsUid = null;
             _auth.SignOut();
             _onRefreshToolbar();
             _onRefreshSelf();
@@ -273,11 +276,16 @@ public sealed class OnlinePopoverView : Border
         DockPanel.SetDock(signOutBtn, Dock.Right);
         profileRow.Children.Add(signOutBtn);
 
-        var copyBtn = PopoverUi.CreatePillToggle(L.T("online.copy"), false, () =>
-        {
-            try { Clipboard.SetText(session.Handle); } catch { }
-            SetStatus(L.T("online.copied"), isError: false);
-        }, minWidth: 46);
+        var copyBtn = PopoverUi.CreatePillToggle(
+            L.T("online.copy"),
+            false,
+            () =>
+            {
+                try { Clipboard.SetText(session.Handle); } catch { }
+                SetStatus(L.T("online.copied"), isError: false);
+            },
+            tooltip: L.IsRussian ? $"Скопировать тег ({session.Handle})" : $"Copy tag ({session.Handle})",
+            minWidth: 50);
         copyBtn.Height = 22;
         copyBtn.Margin = new Thickness(0, 0, 4, 0);
         DockPanel.SetDock(copyBtn, Dock.Right);
@@ -648,15 +656,34 @@ public sealed class OnlinePopoverView : Border
         _root.Children.Add(PopoverUi.MakeSectionCard(stack, new Thickness(0, 0, 0, 6)));
     }
 
+    private async Task<IReadOnlyList<OnlineFriend>> GetFriendsCachedAsync(bool forceRefresh = false)
+    {
+        string? uid = _auth.CurrentSession?.Uid;
+        if (!forceRefresh &&
+            !string.IsNullOrEmpty(uid) &&
+            s_cachedFriends is not null &&
+            string.Equals(s_cachedFriendsUid, uid, StringComparison.Ordinal) &&
+            (DateTime.UtcNow - s_cachedFriendsAtUtc).TotalSeconds < 20.0)
+        {
+            return s_cachedFriends;
+        }
+
+        var fetched = await _auth.FetchFriendsAsync();
+        s_cachedFriendsUid = uid;
+        s_cachedFriends = fetched;
+        s_cachedFriendsAtUtc = DateTime.UtcNow;
+        return fetched;
+    }
+
     private async Task LoadInvitesAndFriendsAsync(bool activeLobbyMode)
     {
         try
         {
             if (activeLobbyMode)
             {
-                var friends = await _auth.FetchFriendsAsync();
+                var friends = await GetFriendsCachedAsync();
                 if (_isUnloaded) return;
-                Dispatcher.Invoke(() =>
+                await Dispatcher.InvokeAsync(() =>
                 {
                     if (_isUnloaded) return;
                     _asyncSection.Children.Clear();
@@ -698,14 +725,14 @@ public sealed class OnlinePopoverView : Border
             else
             {
                 var invitesTask = _auth.FetchLobbyInvitesAsync();
-                var friendsTask = _auth.FetchFriendsAsync();
+                var friendsTask = GetFriendsCachedAsync();
                 await Task.WhenAll(invitesTask, friendsTask);
                 if (_isUnloaded) return;
 
                 var invites = invitesTask.Result;
                 var friends = friendsTask.Result;
 
-                Dispatcher.Invoke(() =>
+                await Dispatcher.InvokeAsync(() =>
                 {
                     if (_isUnloaded) return;
                     _asyncSection.Children.Clear();
@@ -910,6 +937,7 @@ public sealed class OnlinePopoverView : Border
             Content = label,
             Template = PopoverUi.BuildRoundedButtonTemplate(7)
         };
+        FluentDockProps.SetIsActiveTool(btn, true);
         btn.Click += (_, _) => onClick();
         return btn;
     }
@@ -932,6 +960,7 @@ public sealed class OnlinePopoverView : Border
             Content = label,
             Template = PopoverUi.BuildRoundedButtonTemplate(7)
         };
+        FluentDockProps.SetIsActiveTool(btn, true);
         btn.Click += (_, _) => onClick();
         return btn;
     }

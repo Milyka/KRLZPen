@@ -66,12 +66,7 @@ public sealed class MarksPopoverView : StackPanel
             _ => BuildStampsTab()
         };
 
-        Children.Add(new ScrollViewer
-        {
-            MaxHeight = 450,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            Content = body
-        });
+        Children.Add(body);
     }
 
     private void SelectToolIfNotEditingSelection(ToolType tool)
@@ -174,14 +169,32 @@ public sealed class MarksPopoverView : StackPanel
         numBox.LostFocus += (_, _) =>
         {
             if (int.TryParse(numBox.Text.Trim(), out int parsed) && parsed >= 1)
-                _layerManager.ResetStepCounter(Math.Min(999, parsed));
+            {
+                int clamped = Math.Min(999, parsed);
+                _layerManager.ResetStepCounter(clamped);
+                numBox.Text = clamped.ToString();
+            }
+            else
+            {
+                numBox.Text = _state.NextStepNumber.ToString();
+            }
         };
         numBox.KeyDown += (_, e) =>
         {
-            if (e.Key == Key.Enter && int.TryParse(numBox.Text.Trim(), out int parsed) && parsed >= 1)
+            if (e.Key == Key.Enter)
             {
-                _layerManager.ResetStepCounter(Math.Min(999, parsed));
-                _onRefreshSelf();
+                if (int.TryParse(numBox.Text.Trim(), out int parsed) && parsed >= 1)
+                {
+                    int clamped = Math.Min(999, parsed);
+                    _layerManager.ResetStepCounter(clamped);
+                    numBox.Text = clamped.ToString();
+                    _onRefreshSelf();
+                }
+                else
+                {
+                    numBox.Text = _state.NextStepNumber.ToString();
+                }
+                e.Handled = true;
             }
         };
         stepper.Children.Add(numBox);
@@ -223,7 +236,7 @@ public sealed class MarksPopoverView : StackPanel
             {
                 _state.StampMode = StampCategoryMode.Counter;
                 _state.CounterContainerShape = captured;
-                _onSelectTool(ToolType.Stamp);
+                SelectToolIfNotEditingSelection(ToolType.Stamp);
                 _onLiveStyleChanged();
                 _onRefreshSelf();
             });
@@ -251,7 +264,7 @@ public sealed class MarksPopoverView : StackPanel
             {
                 _state.StampMode = StampCategoryMode.TextStamp;
                 _state.ActiveStampText = captured;
-                _onSelectTool(ToolType.Stamp);
+                SelectToolIfNotEditingSelection(ToolType.Stamp);
                 _onLiveStyleChanged();
                 _onRefreshSelf();
             });
@@ -284,7 +297,7 @@ public sealed class MarksPopoverView : StackPanel
                 _state.CustomStampText = txt;
                 _state.ActiveStampText = txt;
                 _state.StampMode = StampCategoryMode.TextStamp;
-                _onSelectTool(ToolType.Stamp);
+                SelectToolIfNotEditingSelection(ToolType.Stamp);
                 _onLiveStyleChanged();
                 _onRefreshSelf();
             }, minWidth: 52);
@@ -340,32 +353,45 @@ public sealed class MarksPopoverView : StackPanel
             pBtn.FontSize = 10;
             tiltPresets.Children.Add(pBtn);
         }
-        DockPanel.SetDock(tiltPresets, Dock.Right);
-        tiltHeader.Children.Add(tiltPresets);
-        tiltHeader.Children.Add(new TextBlock
-        {
-            Text = L.T("msr.stamps.tilt"),
-            FontFamily = PopoverUi.FluentFont,
-            FontSize = 11,
-            Foreground = PopoverUi.TextSecondary,
-            VerticalAlignment = VerticalAlignment.Center
-        });
-        styleStack.Children.Add(tiltHeader);
-
-        styleStack.Children.Add(PopoverUi.CreateLabeledSlider(
-            "",
-            -45,
-            45,
-            _state.StampDefaultTiltDegrees,
-            v => $"{(int)Math.Round(v)}°",
-            v =>
+            var tiltValueBadge = new TextBlock
             {
-                _state.StampDefaultTiltDegrees = (float)Math.Round(v);
-                if (_onLiveSliderPreview is not null) _onLiveSliderPreview();
-                else _onLiveStyleChanged();
-            },
-            onDragStarted: () => _onBeginSliderDrag?.Invoke(),
-            onDragCompleted: () => _onCommitSliderDrag?.Invoke()));
+                Text = $"{(int)Math.Round(_state.StampDefaultTiltDegrees)}°",
+                FontFamily = PopoverUi.FluentFont,
+                FontSize = 10.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = PopoverUi.Accent,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 6, 0)
+            };
+            tiltPresets.Children.Insert(0, tiltValueBadge);
+
+            DockPanel.SetDock(tiltPresets, Dock.Right);
+            tiltHeader.Children.Add(tiltPresets);
+            tiltHeader.Children.Add(new TextBlock
+            {
+                Text = L.T("msr.stamps.tilt"),
+                FontFamily = PopoverUi.FluentFont,
+                FontSize = 11,
+                Foreground = PopoverUi.TextSecondary,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            styleStack.Children.Add(tiltHeader);
+
+            styleStack.Children.Add(PopoverUi.CreateLabeledSlider(
+                "",
+                -45,
+                45,
+                _state.StampDefaultTiltDegrees,
+                v => $"{(int)Math.Round(v)}°",
+                v =>
+                {
+                    _state.StampDefaultTiltDegrees = (float)Math.Round(v);
+                    tiltValueBadge.Text = $"{(int)Math.Round(v)}°";
+                    if (_onLiveSliderPreview is not null) _onLiveSliderPreview();
+                    else _onLiveStyleChanged();
+                },
+                onDragStarted: () => _onBeginSliderDrag?.Invoke(),
+                onDragCompleted: () => _onCommitSliderDrag?.Invoke()));
 
         styleStack.Children.Add(BuildScalePresetRow(_state.StampScale, sc =>
         {
@@ -449,10 +475,11 @@ public sealed class MarksPopoverView : StackPanel
                 Content = IconFactory.CreateVectorMarkIcon(captured, PopoverUi.TextPrimary, 16),
                 Template = PopoverUi.BuildRoundedButtonTemplate(8)
             };
+            FluentDockProps.SetIsActiveTool(btn, active);
             btn.Click += (_, _) =>
             {
                 _state.ActiveVectorMark = captured;
-                _onSelectTool(ToolType.Checkmark);
+                SelectToolIfNotEditingSelection(ToolType.Checkmark);
                 _onLiveStyleChanged();
                 _onRefreshSelf();
             };
@@ -484,7 +511,7 @@ public sealed class MarksPopoverView : StackPanel
             var btn = PopoverUi.CreatePillToggle(L.T(key), _state.RedactMode == captured, () =>
             {
                 _state.RedactMode = captured;
-                _onSelectTool(ToolType.BlurRedact);
+                SelectToolIfNotEditingSelection(ToolType.BlurRedact);
                 _onLiveStyleChanged();
                 _onRefreshSelf();
             });
@@ -510,7 +537,7 @@ public sealed class MarksPopoverView : StackPanel
             var btn = PopoverUi.CreatePillToggle(L.T(key), _state.RedactShape == captured, () =>
             {
                 _state.RedactShape = captured;
-                _onSelectTool(ToolType.BlurRedact);
+                SelectToolIfNotEditingSelection(ToolType.BlurRedact);
                 _onLiveStyleChanged();
                 _onRefreshSelf();
             });
@@ -645,40 +672,22 @@ public sealed class MarksPopoverView : StackPanel
         });
         optStack.Children.Add(borderRow);
 
-        // Capture Mode toggle (Freeze Snapshot vs Live Update)
+        // Stream-Safe Capture Info Pill (CRIT-02 fix: Freeze Snapshot & Solid Bar are 100% visible in OBS/Zoom/Discord)
         if (_state.RedactMode != RedactMode.SolidBar)
         {
-            var capRow = new DockPanel { Margin = new Thickness(0, 2, 0, 0) };
-            var capPills = new StackPanel { Orientation = Orientation.Horizontal };
-            var freezeBtn = PopoverUi.CreatePillToggle(L.T("msr.redact.freeze"), !_state.RedactLiveCapture, () =>
+            _state.RedactLiveCapture = false;
+            var streamSafeNote = new TextBlock
             {
-                _state.RedactLiveCapture = false;
-                _onLiveStyleChanged();
-                _onRefreshSelf();
-            });
-            freezeBtn.Height = 22;
-            freezeBtn.FontSize = 10.5;
-            var liveBtn = PopoverUi.CreatePillToggle(L.T("msr.redact.live"), _state.RedactLiveCapture, () =>
-            {
-                _state.RedactLiveCapture = true;
-                _onLiveStyleChanged();
-                _onRefreshSelf();
-            });
-            liveBtn.Height = 22;
-            liveBtn.FontSize = 10.5;
-            capPills.Children.Add(freezeBtn);
-            capPills.Children.Add(liveBtn);
-            DockPanel.SetDock(capPills, Dock.Right);
-            capRow.Children.Add(capPills);
-            capRow.Children.Add(new TextBlock
-            {
-                Text = L.T("msr.redact.capture"),
+                Text = L.IsRussian
+                    ? "Снимок защищён для OBS / Zoom / Discord (для видео используйте Сплошную плашку)."
+                    : "Stream-safe snapshot for OBS / Zoom / Discord (use Solid Bar over moving video).",
                 FontFamily = PopoverUi.FluentFont,
-                FontSize = 11,
-                Foreground = PopoverUi.TextSecondary,
-                VerticalAlignment = VerticalAlignment.Center
-            });
-            optStack.Children.Add(capRow);
+                FontSize = 10.5,
+                Foreground = PopoverUi.GreenAccent,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 4, 0, 0)
+            };
+            optStack.Children.Add(streamSafeNote);
         }
 
         panel.Children.Add(PopoverUi.MakeSectionCard(optStack, new Thickness(0, 0, 0, 2)));

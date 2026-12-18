@@ -261,7 +261,7 @@ public static class ShapeGeometryBuilder
     {
         var r = rawRect.Standardized;
         var path = new SKPath();
-        if (r.Width < 0.5f && r.Height < 0.5f)
+        if (r.Width < 0.5f || r.Height < 0.5f)
             return path;
 
         float l = r.Left, t = r.Top, w = r.Width, h = r.Height, ri = r.Right, b = r.Bottom;
@@ -766,6 +766,164 @@ public static class ShapeGeometryBuilder
         return path;
     }
 
+    public static bool HasSeparateFillSilhouette(GeometricShapeKind kind) => kind is
+        GeometricShapeKind.FlowMultiDocument or
+        GeometricShapeKind.FlowDatabase or
+        GeometricShapeKind.FlowPredefinedProcess or
+        GeometricShapeKind.FlowLoopNode or
+        GeometricShapeKind.Sun or
+        GeometricShapeKind.CheckBadge or
+        GeometricShapeKind.WarningTriangle;
+
+    /// <summary>
+    /// Builds a clean, closed outer fill silhouette without open interior stroke contours
+    /// so filling FlowDatabase, CheckBadge, Sun, etc. never punches counter-wound cutout holes.
+    /// </summary>
+    public static SKPath BuildFillSilhouettePath(GeometricShapeKind kind, SKRect rawRect)
+    {
+        if (!HasSeparateFillSilhouette(kind))
+            return BuildPath(kind, rawRect);
+
+        var r = rawRect.Standardized;
+        var path = new SKPath();
+        if (r.Width < 0.5f || r.Height < 0.5f)
+            return path;
+
+        float l = r.Left, t = r.Top, w = r.Width, h = r.Height, ri = r.Right, b = r.Bottom;
+        switch (kind)
+        {
+            case GeometricShapeKind.FlowMultiDocument:
+                {
+                    float off = Math.Min(w, h) * 0.12f;
+                    var front = new SKRect(l, t + off, ri - off, b);
+                    float waveH = front.Height * 0.16f;
+                    using var frontPath = new SKPath();
+                    frontPath.MoveTo(front.Left, front.Top);
+                    frontPath.LineTo(front.Right, front.Top);
+                    frontPath.LineTo(front.Right, front.Bottom - waveH);
+                    frontPath.CubicTo(front.Left + front.Width * 0.72f, front.Bottom - waveH * 2.1f, front.Left + front.Width * 0.32f, front.Bottom + waveH * 0.7f, front.Left, front.Bottom - waveH * 0.5f);
+                    frontPath.Close();
+
+                    using var backPath = new SKPath();
+                    backPath.AddRect(new SKRect(l + off, t, ri, b - off * 1.4f));
+                    using var merged = frontPath.Op(backPath, SKPathOp.Union);
+                    if (merged is not null) path.AddPath(merged);
+                    else path.AddPath(frontPath);
+                    break;
+                }
+            case GeometricShapeKind.FlowDatabase:
+                {
+                    float ry = Math.Max(2f, h * 0.16f);
+                    var topOval = new SKRect(l, t, ri, t + ry * 2f);
+                    var botOval = new SKRect(l, b - ry * 2f, ri, b);
+                    path.MoveTo(l, t + ry);
+                    path.ArcTo(topOval, 180, 180, false);
+                    path.LineTo(ri, b - ry);
+                    path.ArcTo(botOval, 0, 180, false);
+                    path.Close();
+                    break;
+                }
+            case GeometricShapeKind.FlowPredefinedProcess:
+                path.AddRect(r);
+                break;
+            case GeometricShapeKind.FlowLoopNode:
+                {
+                    float side = Math.Min(w, h);
+                    path.AddOval(new SKRect(r.MidX - side * 0.5f, r.MidY - side * 0.5f, r.MidX + side * 0.5f, r.MidY + side * 0.5f));
+                    break;
+                }
+            case GeometricShapeKind.Sun:
+                {
+                    float rx = w * 0.24f, ry = h * 0.24f;
+                    path.AddOval(new SKRect(r.MidX - rx, r.MidY - ry, r.MidX + rx, r.MidY + ry));
+                    break;
+                }
+            case GeometricShapeKind.CheckBadge:
+                path.AddOval(r);
+                break;
+            case GeometricShapeKind.WarningTriangle:
+                path.MoveTo(r.MidX, t);
+                path.LineTo(ri, b);
+                path.LineTo(l, b);
+                path.Close();
+                break;
+        }
+        return path;
+    }
+
+    /// <summary>
+    /// Builds interior stroke-only detail marks so SolidFill + NoOutline still renders inner symbols crisply.
+    /// </summary>
+    public static SKPath? BuildInteriorDetailPath(GeometricShapeKind kind, SKRect rawRect)
+    {
+        var r = rawRect.Standardized;
+        if (r.Width < 2f || r.Height < 2f)
+            return null;
+
+        float l = r.Left, t = r.Top, w = r.Width, h = r.Height, ri = r.Right, b = r.Bottom;
+        switch (kind)
+        {
+            case GeometricShapeKind.FlowDatabase:
+                {
+                    var p = new SKPath();
+                    float ry = Math.Max(2f, h * 0.16f);
+                    p.MoveTo(l, t + ry);
+                    p.ArcTo(new SKRect(l, t, ri, t + ry * 2f), 180, -180, false);
+                    return p;
+                }
+            case GeometricShapeKind.FlowPredefinedProcess:
+                {
+                    var p = new SKPath();
+                    float bar = w * 0.16f;
+                    p.MoveTo(l + bar, t);
+                    p.LineTo(l + bar, b);
+                    p.MoveTo(ri - bar, t);
+                    p.LineTo(ri - bar, b);
+                    return p;
+                }
+            case GeometricShapeKind.FlowLoopNode:
+                {
+                    var p = new SKPath();
+                    float d = Math.Min(w, h) * 0.34f;
+                    p.MoveTo(r.MidX - d, r.MidY - d);
+                    p.LineTo(r.MidX + d, r.MidY + d);
+                    p.MoveTo(r.MidX + d, r.MidY - d);
+                    p.LineTo(r.MidX - d, r.MidY + d);
+                    return p;
+                }
+            case GeometricShapeKind.Sun:
+                {
+                    var p = new SKPath();
+                    float rx = w * 0.24f, ry = h * 0.24f;
+                    for (int i = 0; i < 8; i++)
+                    {
+                        float a = i * MathF.PI / 4f;
+                        p.MoveTo(r.MidX + MathF.Cos(a) * rx * 1.38f, r.MidY + MathF.Sin(a) * ry * 1.38f);
+                        p.LineTo(r.MidX + MathF.Cos(a) * (w * 0.49f), r.MidY + MathF.Sin(a) * (h * 0.49f));
+                    }
+                    return p;
+                }
+            case GeometricShapeKind.CheckBadge:
+                {
+                    var p = new SKPath();
+                    p.MoveTo(l + w * 0.28f, r.MidY + h * 0.02f);
+                    p.LineTo(l + w * 0.44f, b - h * 0.28f);
+                    p.LineTo(ri - w * 0.25f, t + h * 0.30f);
+                    return p;
+                }
+            case GeometricShapeKind.WarningTriangle:
+                {
+                    var p = new SKPath();
+                    p.MoveTo(r.MidX, t + h * 0.38f);
+                    p.LineTo(r.MidX, b - h * 0.28f);
+                    p.AddCircle(r.MidX, b - h * 0.14f, Math.Max(0.75f, Math.Min(w, h) * 0.04f));
+                    return p;
+                }
+            default:
+                return null;
+        }
+    }
+
     private static void AddRegularPolygon(SKPath path, SKRect r, int sides, float startAngle)
     {
         float cx = r.MidX, cy = r.MidY;
@@ -856,10 +1014,12 @@ public static class ShapeGeometryBuilder
     private static void AddSpeechBubbleRect(SKPath path, SKRect r, float cornerRatio)
     {
         float bodyBot = r.Top + r.Height * 0.78f;
-        float bodyH = Math.Max(4f, bodyBot - r.Top);
-        float cr = cornerRatio > 0.01f ? Math.Min(14f, Math.Min(r.Width, bodyH) * cornerRatio) : 0f;
-        float tailLeft = r.Left + Math.Max(cr + 2f, r.Width * 0.20f);
-        float tailRight = Math.Min(r.Right - cr - 1f, tailLeft + Math.Max(3f, r.Width * 0.20f));
+        float bodyH = Math.Max(2f, bodyBot - r.Top);
+        float cr = cornerRatio > 0.01f ? Math.Min(14f, Math.Min(r.Width * 0.45f, bodyH * 0.45f) * (cornerRatio / 0.22f)) : 0f;
+        float minX = r.Left + cr;
+        float maxX = Math.Max(minX, r.Right - cr);
+        float tailLeft = Math.Clamp(r.Left + Math.Max(cr + 1f, r.Width * 0.20f), minX, maxX);
+        float tailRight = Math.Clamp(tailLeft + Math.Max(2f, r.Width * 0.20f), tailLeft, maxX);
         float tailTipX = r.Left + r.Width * 0.14f;
 
         path.MoveTo(r.Left + cr, r.Top);

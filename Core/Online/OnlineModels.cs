@@ -47,7 +47,36 @@ public sealed class OnlineLobbyMeta
     public bool IsPrivate { get; set; } = true;
     public bool GlobalDrawLocked { get; set; }
     public string ScreenLabel { get; set; } = string.Empty;
+    public float AspectRatio { get; set; } = 16f / 9f;
     public long CreatedAt { get; set; }
+}
+
+public static class OnlineIdValidator
+{
+    public static bool IsSafeKey(string? id)
+    {
+        if (string.IsNullOrEmpty(id) || id.Length > 128)
+            return false;
+
+        foreach (char c in id)
+        {
+            bool ok = (c >= 'A' && c <= 'Z') ||
+                      (c >= 'a' && c <= 'z') ||
+                      (c >= '0' && c <= '9') ||
+                      c == '_' || c == '-';
+            if (!ok)
+                return false;
+        }
+        return true;
+    }
+
+    public static string Truncate(string? value, int maxLength, string fallback = "")
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return fallback;
+        string trimmed = value.Trim();
+        return trimmed.Length <= maxLength ? trimmed : trimmed[..maxLength];
+    }
 }
 
 public sealed class OnlineLobbyMember

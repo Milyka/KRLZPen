@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -70,6 +71,24 @@ public sealed class PencilPopoverView : StackPanel
         previewCard.Height = 52;
         Children.Add(previewCard);
 
+        void OnStatePropChanged(object? s, PropertyChangedEventArgs e)
+        {
+            if (e.PropertyName is nameof(AppState.StrokeWidth) or nameof(AppState.StrokeOpacity) or nameof(AppState.PrimaryColor))
+            {
+                Dispatcher.BeginInvoke(() =>
+                {
+                    sizeBadge.Text = $"{_state.GetProfileFor(ToolType.Brush, currentPencil).Size:0.#} px";
+                    RefreshLivePreview(currentPencil);
+                });
+            }
+        }
+        Loaded += (_, _) =>
+        {
+            _state.PropertyChanged -= OnStatePropChanged;
+            _state.PropertyChanged += OnStatePropChanged;
+        };
+        Unloaded += (_, _) => _state.PropertyChanged -= OnStatePropChanged;
+
         // 2. Clean 3-Pencil Selector
         Children.Add(PopoverUi.MakeSectionLabel(L.T("brushes.section.pencils")));
 
@@ -77,7 +96,7 @@ public sealed class PencilPopoverView : StackPanel
         BrushKind[] pencils = [BrushKind.StandardPencil, BrushKind.SketchPencil, BrushKind.RibbonPencil];
         foreach (var pencil in pencils)
         {
-            bool active = state.ActiveTool == ToolType.Brush && currentPencil == pencil;
+            bool active = state.ActiveTool == ToolType.Brush && state.ActiveBrush == pencil;
             Children.Add(BuildBrushRow(pencil, active, rowPreviewColor, () =>
             {
                 onSelectPencil(pencil);
@@ -260,6 +279,7 @@ public sealed class PencilPopoverView : StackPanel
             Content = rowGrid,
             Template = PopoverUi.BuildRoundedButtonTemplate(8)
         };
+        FluentDockProps.SetIsActiveTool(btn, active);
         btn.Click += (_, _) => onClick();
         return btn;
     }

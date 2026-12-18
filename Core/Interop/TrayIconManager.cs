@@ -27,6 +27,7 @@ public sealed class TrayIconManager : IDisposable
     private IntPtr _hIconDrawMode;
     private bool _isDrawModeIconActive;
     private string? _lastTooltip;
+    private ContextMenu? _activeMenu;
     private bool _added;
     private bool _disposed;
 
@@ -43,7 +44,7 @@ public sealed class TrayIconManager : IDisposable
 
     public void Attach(IntPtr fallbackHwnd = default)
     {
-        if (_added || _disposed)
+        if (_trayHost is not null || _disposed)
             return;
 
         _taskbarCreatedMsg = NativeMethods.RegisterWindowMessage("TaskbarCreated");
@@ -75,6 +76,7 @@ public sealed class TrayIconManager : IDisposable
         if (_hwnd == IntPtr.Zero || _disposed)
             return;
 
+        string tip = string.IsNullOrEmpty(_lastTooltip) ? L.T("tray.tip_default") : _lastTooltip;
         var nid = new NativeMethods.NOTIFYICONDATA
         {
             cbSize = (uint)Marshal.SizeOf<NativeMethods.NOTIFYICONDATA>(),
@@ -83,7 +85,7 @@ public sealed class TrayIconManager : IDisposable
             uFlags = NativeMethods.NIF_MESSAGE | NativeMethods.NIF_ICON | NativeMethods.NIF_TIP,
             uCallbackMessage = TrayCallbackMsg,
             hIcon = _isDrawModeIconActive ? _hIconDrawMode : _hIconIdle,
-            szTip = L.T("tray.tip_default")
+            szTip = tip.Length > 127 ? tip[..127] : tip
         };
 
         _added = NativeMethods.Shell_NotifyIcon(NativeMethods.NIM_ADD, ref nid);
@@ -91,10 +93,12 @@ public sealed class TrayIconManager : IDisposable
 
     public void UpdateDrawModeStatus(bool isDrawMode)
     {
-        if (!_added || _disposed || _hwnd == IntPtr.Zero || _isDrawModeIconActive == isDrawMode)
+        bool changed = _isDrawModeIconActive != isDrawMode;
+        _isDrawModeIconActive = isDrawMode;
+
+        if (!_added || _disposed || _hwnd == IntPtr.Zero || !changed)
             return;
 
-        _isDrawModeIconActive = isDrawMode;
         IntPtr nextIcon = isDrawMode ? _hIconDrawMode : _hIconIdle;
         if (nextIcon == IntPtr.Zero)
             return;
@@ -113,10 +117,10 @@ public sealed class TrayIconManager : IDisposable
 
     public void UpdateTooltip(string tip)
     {
+        _lastTooltip = tip;
         if (!_added || _disposed || _hwnd == IntPtr.Zero)
             return;
 
-        _lastTooltip = tip;
         var nid = new NativeMethods.NOTIFYICONDATA
         {
             cbSize = (uint)Marshal.SizeOf<NativeMethods.NOTIFYICONDATA>(),
@@ -170,8 +174,17 @@ public sealed class TrayIconManager : IDisposable
 
     private void ShowContextMenu()
     {
-        // Focus ONLY the tiny hidden tray host window so clicking outside dismisses the menu
-        // without EVER foregrounding the fullscreen OverlayWindow.
+        if (_activeMenu is not null)
+        {
+            _activeMenu.IsOpen = false;
+            _activeMenu = null;
+        }
+
+        // Record prior external foreground window so dismissing the tray menu never strands Win32 focus on _trayHost
+        IntPtr prevFg = NativeMethods.GetForegroundWindow();
+        if (prevFg != IntPtr.Zero && NativeMethods.IsOwnProcessWindow(prevFg))
+            prevFg = IntPtr.Zero;
+
         if (_hwnd != IntPtr.Zero)
             _ = NativeMethods.SetForegroundWindow(_hwnd);
 
@@ -197,6 +210,18 @@ public sealed class TrayIconManager : IDisposable
         menu.Items.Add(new Separator());
         menu.Items.Add(MakeMenuItem(L.T("tray.exit"), () => ExitRequested?.Invoke()));
 
+        menu.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(_activeMenu, menu))
+                _activeMenu = null;
+            if (!_disposed && prevFg != IntPtr.Zero && NativeMethods.IsWindow(prevFg) &&
+                NativeMethods.GetForegroundWindow() == _hwnd)
+            {
+                _ = NativeMethods.SetForegroundWindow(prevFg);
+            }
+        };
+
+        _activeMenu = menu;
         menu.IsOpen = true;
     }
 
@@ -348,6 +373,11 @@ public sealed class TrayIconManager : IDisposable
             return;
 
         _disposed = true;
+        if (_activeMenu is not null)
+        {
+            try { _activeMenu.IsOpen = false; } catch { }
+            _activeMenu = null;
+        }
         if (_added && _hwnd != IntPtr.Zero)
         {
             var nid = new NativeMethods.NOTIFYICONDATA

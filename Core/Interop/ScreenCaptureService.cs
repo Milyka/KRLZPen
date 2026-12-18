@@ -53,6 +53,12 @@ public sealed class ScreenCaptureService : IDisposable
 
         try
         {
+            // Clear DIB buffer first so out-of-desktop monitor edges never smear stale pixels from prior frames
+            unsafe
+            {
+                new Span<byte>(_dibBits.ToPointer(), captureSize * captureSize * 4).Clear();
+            }
+
             bool ok = NativeMethods.BitBlt(
                 _memDc,
                 0,
@@ -85,8 +91,8 @@ public sealed class ScreenCaptureService : IDisposable
         if (physWidth <= 1 || physHeight <= 1)
             return null;
 
-        physWidth = Math.Clamp(physWidth, 2, 7680);
-        physHeight = Math.Clamp(physHeight, 2, 4320);
+        physWidth = Math.Clamp(physWidth, 2, 16384);
+        physHeight = Math.Clamp(physHeight, 2, 8640);
 
         IntPtr screenDc = NativeMethods.GetDC(IntPtr.Zero);
         if (screenDc == IntPtr.Zero)
@@ -118,6 +124,13 @@ public sealed class ScreenCaptureService : IDisposable
             dibBmp = NativeMethods.CreateDIBSection(memDc, ref bmi, NativeMethods.DIB_RGB_COLORS, out IntPtr bits, IntPtr.Zero, 0);
             if (dibBmp == IntPtr.Zero || bits == IntPtr.Zero)
                 return null;
+
+            unsafe
+            {
+                long totalBytes = (long)physWidth * physHeight * 4;
+                if (totalBytes <= int.MaxValue)
+                    new Span<byte>(bits.ToPointer(), (int)totalBytes).Clear();
+            }
 
             oldBmp = NativeMethods.SelectObject(memDc, dibBmp);
             bool ok = NativeMethods.BitBlt(memDc, 0, 0, physWidth, physHeight, screenDc, physX, physY, NativeMethods.SRCCOPY);

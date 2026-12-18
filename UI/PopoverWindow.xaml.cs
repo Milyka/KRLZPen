@@ -62,6 +62,7 @@ public partial class PopoverWindow : Window
         // Keep WS_EX_NOACTIVATE off so clicking a TextBox/ComboBox inside a popover can activate for typing;
         // WndProc's WM_MOUSEACTIVATE returning MA_NOACTIVATE keeps all non-TextBox clicks non-focus-stealing.
         NativeMethods.ApplyToolWindowStyle(_hwnd, noActivate: false, clickThrough: false);
+        CardBorder.CornerRadius = FluentBackdropHelper.IsWindows11OrNewer ? new CornerRadius(8) : new CornerRadius(0);
         FluentBackdropHelper.Apply(this, !_state.IsLightTheme);
         ApplyObsStealth();
     }
@@ -96,6 +97,9 @@ public partial class PopoverWindow : Window
 
     private bool IsMouseOverTextBox()
     {
+        if (_isClosingAnimated || !IsVisible)
+            return false;
+
         DependencyObject? hit = null;
 
         // Accurate hit-test from live screen cursor so first click from external apps activates TextBox immediately
@@ -228,6 +232,7 @@ public partial class PopoverWindow : Window
 
             _isClosingAnimated = false;
             PopoverHost.IsHitTestVisible = true;
+            PopoverAnimator.CancelAll(PopoverHost, HostScale, HostTranslate);
             PopoverHost.Content = null;
             if (IsVisible)
                 Hide();
@@ -240,59 +245,89 @@ public partial class PopoverWindow : Window
         if (ownerWin is null || PresentationSource.FromVisual(anchor) is null)
             return;
 
-        var workArea = NativeMethods.GetMonitorWorkAreaDip(ownerWin);
-        MaxHeight = Math.Max(300, workArea.Height - 24);
-        PopoverScroll.MaxHeight = Math.Max(260, workArea.Height - 50);
+        IntPtr ownerHwnd = new WindowInteropHelper(ownerWin).Handle;
+        var (workPhys, scaleX, scaleY) = NativeMethods.GetMonitorWorkAreaPhysical(ownerHwnd);
+        double workHeightDip = Math.Max(360.0, (workPhys.Bottom - workPhys.Top) / Math.Max(0.5, scaleY));
+        MaxHeight = Math.Max(300, workHeightDip - 24);
+        PopoverScroll.MaxHeight = Math.Max(260, workHeightDip - 50);
 
-        Point anchorTopLeftDip;
+        if (_hwnd == IntPtr.Zero || ownerHwnd == IntPtr.Zero || !NativeMethods.GetWindowRect(ownerHwnd, out var ownerRect))
+            return;
+
+        Point anchorTopLeftPhys;
+        Point anchorBottomRightPhys;
         try
         {
-            var ptPhys = anchor.PointToScreen(new Point(0, 0));
-            var source = PresentationSource.FromVisual(ownerWin);
-            if (source?.CompositionTarget is not null)
-                anchorTopLeftDip = source.CompositionTarget.TransformFromDevice.Transform(ptPhys);
-            else
-                anchorTopLeftDip = ptPhys;
+            anchorTopLeftPhys = anchor.PointToScreen(new Point(0, 0));
+            anchorBottomRightPhys = anchor.PointToScreen(new Point(anchor.ActualWidth, anchor.ActualHeight));
         }
         catch
         {
-            anchorTopLeftDip = new Point(ownerWin.Left, ownerWin.Top);
+            anchorTopLeftPhys = new Point(ownerRect.Left, ownerRect.Top);
+            anchorBottomRightPhys = new Point(ownerRect.Right, ownerRect.Bottom);
         }
 
-        double popW = ActualWidth > 1 ? ActualWidth : DesiredSize.Width;
-        double popH = ActualHeight > 1 ? ActualHeight : DesiredSize.Height;
-        if (popW < 10) popW = 260;
-        if (popH < 10) popH = 200;
+        var myDpi = VisualTreeHelper.GetDpi(this);
+        double myScaleX = myDpi.DpiScaleX > 0.2 ? myDpi.DpiScaleX : scaleX;
+        double myScaleY = myDpi.DpiScaleY > 0.2 ? myDpi.DpiScaleY : scaleY;
 
-        const double gap = 8;
-        double targetLeft;
-        double targetTop;
+        double popWDip = ActualWidth > 1 ? ActualWidth : DesiredSize.Width;
+        double popHDip = ActualHeight > 1 ? ActualHeight : DesiredSize.Height;
+        if (popWDip < 10) popWDip = 260;
+        if (popHDip < 10) popHDip = 200;
+
+        int popWPhys = Math.Max(40, (int)Math.Round(popWDip * myScaleX));
+        int popHPhys = Math.Max(40, (int)Math.Round(popHDip * myScaleY));
+        if (NativeMethods.GetWindowRect(_hwnd, out var popRect))
+        {
+            int rectW = popRect.Right - popRect.Left;
+            int rectH = popRect.Bottom - popRect.Top;
+            if (ActualWidth <= 1 && rectW > 20) popWPhys = rectW;
+            if (ActualHeight <= 1 && rectH > 20) popHPhys = rectH;
+        }
+
+        int gapX = (int)Math.Round(8.0 * scaleX);
+        int gapY = (int)Math.Round(8.0 * scaleY);
+        int marginX = (int)Math.Round(6.0 * scaleX);
+        int marginY = (int)Math.Round(6.0 * scaleY);
+
+        int targetLeftPhys;
+        int targetTopPhys;
 
         if (dockIsVertical)
         {
-            double rightCandidate = ownerWin.Left + ownerWin.ActualWidth + gap;
-            double leftCandidate = ownerWin.Left - popW - gap;
+            int rightCandidate = ownerRect.Right + gapX;
+            int leftCandidate = ownerRect.Left - popWPhys - gapX;
 
-            _openedOnRightSide = rightCandidate + popW <= workArea.Right - 4;
-            targetLeft = _openedOnRightSide ? rightCandidate : leftCandidate;
-            targetTop = anchorTopLeftDip.Y - 12;
+            _openedOnRightSide = rightCandidate + popWPhys <= workPhys.Right - marginX;
+            targetLeftPhys = _openedOnRightSide ? rightCandidate : leftCandidate;
+            targetTopPhys = (int)Math.Round(anchorTopLeftPhys.Y - 12.0 * scaleY);
         }
         else
         {
-            double belowCandidate = ownerWin.Top + ownerWin.ActualHeight + gap;
-            double aboveCandidate = ownerWin.Top - popH - gap;
+            int belowCandidate = ownerRect.Bottom + gapY;
+            int aboveCandidate = ownerRect.Top - popHPhys - gapY;
 
-            _openedBelow = belowCandidate + popH <= workArea.Bottom - 4;
-            targetLeft = anchorTopLeftDip.X + anchor.ActualWidth * 0.5 - popW * 0.5;
-            targetTop = _openedBelow ? belowCandidate : aboveCandidate;
+            _openedBelow = belowCandidate + popHPhys <= workPhys.Bottom - marginY;
+            double anchorCenterX = (anchorTopLeftPhys.X + anchorBottomRightPhys.X) * 0.5;
+            targetLeftPhys = (int)Math.Round(anchorCenterX - popWPhys * 0.5);
+            targetTopPhys = _openedBelow ? belowCandidate : aboveCandidate;
         }
 
-        double minLeft = workArea.Left + 6;
-        double maxLeft = Math.Max(minLeft, workArea.Right - popW - 6);
-        double minTop = workArea.Top + 6;
-        double maxTop = Math.Max(minTop, workArea.Bottom - popH - 6);
+        int minLeft = workPhys.Left + marginX;
+        int maxLeft = Math.Max(minLeft, workPhys.Right - popWPhys - marginX);
+        int minTop = workPhys.Top + marginY;
+        int maxTop = Math.Max(minTop, workPhys.Bottom - popHPhys - marginY);
 
-        Left = Math.Clamp(targetLeft, minLeft, maxLeft);
-        Top = Math.Clamp(targetTop, minTop, maxTop);
+        int clampedX = Math.Clamp(targetLeftPhys, minLeft, maxLeft);
+        int clampedY = Math.Clamp(targetTopPhys, minTop, maxTop);
+        _ = NativeMethods.SetWindowPos(
+            _hwnd,
+            NativeMethods.HWND_TOPMOST,
+            clampedX,
+            clampedY,
+            0,
+            0,
+            NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOZORDER | NativeMethods.SWP_NOACTIVATE);
     }
 }

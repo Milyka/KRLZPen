@@ -13,6 +13,9 @@ namespace KRLZPen.Rendering;
 /// </summary>
 public static class VectorMarksRenderer
 {
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<VectorMarkKind, SKPath> ParsedMarkTemplateCache = new();
+    private static readonly SKMaskFilter CachedDropShadowBlur = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 4f);
+
     public static readonly IReadOnlyList<string> QuickReviewStamps =
         ["OK", "FIX", "BUG", "NEW", "TODO", "IMPORTANT", "WAIT", "APPROVED"];
 
@@ -273,6 +276,8 @@ public static class VectorMarksRenderer
         SKColor iconColor = item.EffectiveColor;
         float iconRadius = r * 0.62f;
 
+        bool hasExplicitSecondaryFill = item.FillColor.Alpha > 0 && item.FillColor != item.Color;
+
         switch (markFrame)
         {
             case MarkFrameStyle.SolidCircle:
@@ -280,22 +285,27 @@ public static class VectorMarksRenderer
                     using var p = new SKPath();
                     p.AddOval(bounds);
                     DrawDropShadow(canvas, p, item.Opacity);
-                    SKColor bgCol = item.FillColor.Alpha > 0 && item.FillColor != item.Color
+                    SKColor bgCol = hasExplicitSecondaryFill
                         ? item.FillColor.WithAlpha(item.Opacity)
                         : item.EffectiveColor;
                     using var fill = new SKPaint { IsAntialias = true, Color = bgCol };
                     canvas.DrawCircle(item.Center, r, fill);
                     using var rim = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 1.6f, Color = new SKColor(0x11, 0x12, 0x15, (byte)(item.Opacity * 0.72f)) };
                     canvas.DrawCircle(item.Center, r, rim);
-                    iconColor = bgCol == item.EffectiveColor ? ContrastTextFor(bgCol, item.Opacity) : item.EffectiveColor;
+                    iconColor = HasSufficientContrast(item.Color, bgCol)
+                        ? item.EffectiveColor
+                        : ContrastTextFor(bgCol, item.Opacity);
                     iconRadius = r * 0.58f;
                     break;
                 }
 
             case MarkFrameStyle.OutlineCircle:
                 {
-                    using var fill = new SKPaint { IsAntialias = true, Color = item.FillColor.WithAlpha((byte)(item.Opacity * 0.16f)) };
-                    canvas.DrawCircle(item.Center, r, fill);
+                    if (hasExplicitSecondaryFill)
+                    {
+                        using var fill = new SKPaint { IsAntialias = true, Color = item.FillColor.WithAlpha((byte)(item.Opacity * 0.18f)) };
+                        canvas.DrawCircle(item.Center, r, fill);
+                    }
                     using var ring = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = Math.Max(2.0f, r * 0.12f), Color = item.EffectiveColor };
                     canvas.DrawCircle(item.Center, r, ring);
                     iconColor = item.EffectiveColor;
@@ -311,11 +321,16 @@ public static class VectorMarksRenderer
                     DrawDropShadow(canvas, p, item.Opacity);
                     using var bg = new SKPaint { IsAntialias = true, Color = new SKColor(0x17, 0x19, 0x20, (byte)(item.Opacity * 0.90f)) };
                     canvas.DrawRoundRect(bounds, cr, cr, bg);
-                    using var tint = new SKPaint { IsAntialias = true, Color = item.FillColor.WithAlpha((byte)(item.Opacity * 0.20f)) };
-                    canvas.DrawRoundRect(bounds, cr, cr, tint);
+                    if (hasExplicitSecondaryFill)
+                    {
+                        using var tint = new SKPaint { IsAntialias = true, Color = item.FillColor.WithAlpha((byte)(item.Opacity * 0.22f)) };
+                        canvas.DrawRoundRect(bounds, cr, cr, tint);
+                    }
                     using var rim = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = Math.Max(1.6f, r * 0.09f), Color = item.EffectiveColor };
                     canvas.DrawRoundRect(bounds, cr, cr, rim);
-                    iconColor = item.EffectiveColor;
+                    iconColor = HasSufficientContrast(item.Color, new SKColor(0x17, 0x19, 0x20))
+                        ? item.EffectiveColor
+                        : new SKColor(0xF5, 0xF7, 0xFA, item.Opacity);
                     iconRadius = r * 0.58f;
                     break;
                 }
@@ -339,10 +354,12 @@ public static class VectorMarksRenderer
         bool drawShadow = false,
         byte opacity = 255)
     {
-        string svg = GetVectorMarkSvg(kind);
-        using var rawPath = SKPath.ParseSvgPathData(svg);
-        if (rawPath is null)
+        var templatePath = ParsedMarkTemplateCache.GetOrAdd(kind, static k =>
+            SKPath.ParseSvgPathData(GetVectorMarkSvg(k)) ?? new SKPath());
+        if (templatePath.IsEmpty)
             return;
+
+        using var rawPath = new SKPath(templatePath);
 
         // Map 18x18 SVG box centered at (9,9) to target (center, radius)
         float scale = (radius * 2f) / 14.5f;
@@ -413,13 +430,12 @@ public static class VectorMarksRenderer
 
     private static void DrawDropShadow(SKCanvas canvas, SKPath path, byte opacity)
     {
-        using var blur = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 4f);
         using var shadowPaint = new SKPaint
         {
             IsAntialias = true,
             Style = SKPaintStyle.Fill,
             Color = new SKColor(0, 0, 0, (byte)(opacity * 0.42f)),
-            MaskFilter = blur
+            MaskFilter = CachedDropShadowBlur
         };
         canvas.Save();
         canvas.Translate(0f, 2f);
@@ -427,10 +443,15 @@ public static class VectorMarksRenderer
         canvas.Restore();
     }
 
+    private static float GetLuminance(SKColor c) =>
+        (0.299f * c.Red + 0.587f * c.Green + 0.114f * c.Blue) / 255f;
+
+    private static bool HasSufficientContrast(SKColor fg, SKColor bg) =>
+        MathF.Abs(GetLuminance(fg) - GetLuminance(bg)) >= 0.30f;
+
     private static SKColor ContrastTextFor(SKColor bg, byte opacity)
     {
-        float lum = (0.299f * bg.Red + 0.587f * bg.Green + 0.114f * bg.Blue) / 255f;
-        return lum > 0.60f
+        return GetLuminance(bg) > 0.60f
             ? new SKColor(0x11, 0x12, 0x15, opacity)
             : new SKColor(0xFF, 0xFF, 0xFF, opacity);
     }

@@ -1,4 +1,6 @@
+using System.Threading;
 using System.Windows;
+using System.Windows.Interop;
 using System.Windows.Threading;
 using KRLZPen.Core.Diagnostics;
 using KRLZPen.Core.Interop;
@@ -14,7 +16,13 @@ namespace KRLZPen;
 
 public partial class App : Application
 {
+    private const string SingleInstanceMutexName = @"Local\KRLZPen_SingleInstance_v1";
+    private static readonly uint ShowToolbarMessage = NativeMethods.RegisterWindowMessage("KRLZPen_ShowToolbar_v1");
+
     private readonly CancellationTokenSource _shutdownCts = new();
+    private Mutex? _instanceMutex;
+    private bool _ownsInstanceMutex;
+    private HwndSource? _broadcastHookSource;
 
     private AppState? _state;
     private LayerManager? _layerManager;
@@ -33,17 +41,48 @@ public partial class App : Application
     private LobbySyncService? _lobbySync;
 
     private bool _lastGamingSafeMode;
+    private bool _lastDrawModeForHotkeys;
     private bool _wasToolbarVisibleBeforeGuest = true;
 
     protected override void OnStartup(StartupEventArgs e)
     {
         WireGlobalExceptionHandlers();
+
+        try
+        {
+            _instanceMutex = new Mutex(initiallyOwned: true, SingleInstanceMutexName, out _ownsInstanceMutex);
+        }
+        catch (AbandonedMutexException)
+        {
+            _ownsInstanceMutex = true;
+        }
+        catch
+        {
+            _ownsInstanceMutex = true;
+        }
+
+        if (!_ownsInstanceMutex)
+        {
+            if (ShowToolbarMessage != 0)
+                _ = NativeMethods.PostMessage(NativeMethods.HWND_BROADCAST, ShowToolbarMessage, IntPtr.Zero, IntPtr.Zero);
+            Shutdown();
+            return;
+        }
+
+        GuestLobbyWindow.IsAppShuttingDown = false;
+        StartupRegistrationService.RefreshRegisteredPathIfPresent();
         BuildIntegrityService.WarmUpAsync();
         base.OnStartup(e);
 
         _state = new AppState();
         var loadedSettings = SettingsStore.Load();
         SettingsStore.ApplyToState(loadedSettings, _state);
+
+        bool startedFromWindowsLogon = e.Args.Any(a =>
+            string.Equals(a, StartupRegistrationService.StartupArg, StringComparison.OrdinalIgnoreCase));
+        if (startedFromWindowsLogon || _state.IsGamingSafeModeEnabled)
+            _state.IsDrawMode = false;
+
         L.SetLanguage(_state.LanguageCode);
         FluentThemeManager.ApplyTheme(_state);
         _layerManager = new LayerManager(_state);
@@ -95,8 +134,12 @@ public partial class App : Application
         if (_state.IsWindowPinEnabled)
             _windowTracker.Start();
 
+        _broadcastHookSource = HwndSource.FromHwnd(_overlayWindow.Handle);
+        _broadcastHookSource?.AddHook(OnBroadcastWndProc);
+
         _lastGamingSafeMode = _state.IsGamingSafeModeEnabled;
-        _hotkeyManager.Attach(_overlayWindow.Handle, _state.KeyBindings, _state.IsGamingSafeModeEnabled);
+        _lastDrawModeForHotkeys = _state.IsDrawMode;
+        _hotkeyManager.Attach(_overlayWindow.Handle, _state.KeyBindings, _state.IsGamingSafeModeEnabled, _state.IsDrawMode);
         _hotkeyManager.HotkeyPressed += OnGlobalHotkeyPressed;
         _hotkeyManager.SetEscapeCaptureEnabled(_state.IsOverlayInteractive);
 
@@ -119,10 +162,36 @@ public partial class App : Application
         OnStateVisualChanged();
     }
 
+    private IntPtr OnBroadcastWndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (ShowToolbarMessage != 0 && (uint)msg == ShowToolbarMessage)
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (_guestLobbyWindow is { IsLoaded: true })
+                {
+                    if (_guestLobbyWindow.WindowState == WindowState.Minimized)
+                        _guestLobbyWindow.WindowState = WindowState.Normal;
+                    _guestLobbyWindow.Activate();
+                }
+                else if (_toolbarWindow is not null)
+                {
+                    if (!_toolbarWindow.IsVisible)
+                        _toolbarWindow.Show();
+                    _toolbarWindow.ClampToMonitorWorkArea();
+                    _toolbarWindow.SyncSideSlidersVisibility();
+                    _toolbarWindow.RefreshVisualStates();
+                }
+            });
+            handled = true;
+        }
+        return IntPtr.Zero;
+    }
+
     private void OnKeyBindingsChanged()
     {
         if (_state is null || _hotkeyManager is null) return;
-        _hotkeyManager.ApplyBindings(_state.KeyBindings, _state.IsGamingSafeModeEnabled);
+        _hotkeyManager.ApplyBindings(_state.KeyBindings, _state.IsGamingSafeModeEnabled, _state.IsDrawMode);
         SaveCurrentSettings();
     }
 
@@ -164,7 +233,8 @@ public partial class App : Application
                 _toolbarWindow?.RefreshVisualStates();
             },
             initialTab: tab,
-            onHotkeyCaptureChanged: capturing => _hotkeyManager?.SetSuspended(capturing));
+            onHotkeyCaptureChanged: capturing => _hotkeyManager?.SetSuspended(capturing),
+            getFailedHotkeys: () => _hotkeyManager?.FailedActions ?? Array.Empty<HotkeyAction>());
 
         win.SourceInitialized += (_, _) => _windowTracker?.IgnoreHandle(win.Handle);
         win.Closed += (_, _) =>
@@ -172,8 +242,10 @@ public partial class App : Application
             _hotkeyManager?.SetSuspended(false);
             if (ReferenceEquals(_settingsHubWindow, win))
                 _settingsHubWindow = null;
+            OnStateVisualChanged();
         };
         _settingsHubWindow = win;
+        OnStateVisualChanged();
         win.Show();
         win.Activate();
     }
@@ -313,15 +385,38 @@ public partial class App : Application
                 _windowTracker.Stop();
         }
 
-        // Re-apply global hotkeys whenever Gaming Safe Mode toggles
-        if (_lastGamingSafeMode != _state.IsGamingSafeModeEnabled)
+        // CRIT-04 fix: Activating Gaming Safe Mode must immediately drop into click-through mode
+        // so OverlayWindow never traps mouse clicks or focus while gaming-hazard hotkeys are unregistered!
+        bool gamingSafeJustEnabled = !_lastGamingSafeMode && _state.IsGamingSafeModeEnabled;
+        if (gamingSafeJustEnabled)
+        {
+            _lastGamingSafeMode = true;
+            _toolbarWindow?.ClosePopover(immediate: true);
+            if (_state.BackdropMode != CanvasBackdropMode.Transparent)
+                _state.BackdropMode = CanvasBackdropMode.Transparent;
+            if (_state.IsSpotlightActive)
+                _state.IsSpotlightActive = false;
+            if (_state.IsZoomActive)
+                _state.IsZoomActive = false;
+            if (_state.IsDrawMode)
+                _state.IsDrawMode = false;
+        }
+
+        if (_lastGamingSafeMode != _state.IsGamingSafeModeEnabled ||
+            (_state.IsGamingSafeModeEnabled && _lastDrawModeForHotkeys != _state.IsDrawMode))
         {
             _lastGamingSafeMode = _state.IsGamingSafeModeEnabled;
-            _hotkeyManager.ApplyBindings(_state.KeyBindings, _state.IsGamingSafeModeEnabled);
+            _lastDrawModeForHotkeys = _state.IsDrawMode;
+            _hotkeyManager.ApplyBindings(_state.KeyBindings, _state.IsGamingSafeModeEnabled, _state.IsDrawMode);
+        }
+        else
+        {
+            _lastDrawModeForHotkeys = _state.IsDrawMode;
         }
 
         _trayIcon.IsGamingSafeModeEnabled = _state.IsGamingSafeModeEnabled;
-        _hotkeyManager.SetEscapeCaptureEnabled(_state.IsOverlayInteractive && _guestLobbyWindow is null);
+        bool settingsOpen = _settingsHubWindow is { IsVisible: true };
+        _hotkeyManager.SetEscapeCaptureEnabled(_state.IsOverlayInteractive && _guestLobbyWindow is null && !settingsOpen);
 
         string mode = _state.IsDrawMode ? L.T("tray.mode_draw") : L.T("tray.mode_pass");
         string label = _state.IsWindowPinEnabled ? _state.PinnedWindowLabel : L.T("common.global");
@@ -358,9 +453,7 @@ public partial class App : Application
             case HotkeyAction.ToggleGamingSafeMode:
                 ToggleGamingSafeMode();
                 _overlayWindow.ShowToast(
-                    _state.IsGamingSafeModeEnabled
-                        ? (L.IsRussian ? "🎮 Игровой режим ВКЛ — мышь защищена" : "🎮 Gaming Safe Mode ON — focus protected")
-                        : (L.IsRussian ? "Игровой режим ВЫКЛ" : "Gaming Safe Mode OFF"),
+                    L.T(_state.IsGamingSafeModeEnabled ? "toast.gaming_safe_on" : "toast.gaming_safe_off"),
                     2.0);
                 break;
 
@@ -491,8 +584,16 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
-        SaveCurrentSettings();
+        GuestLobbyWindow.IsAppShuttingDown = true;
+        if (_ownsInstanceMutex)
+            SaveCurrentSettings();
         _shutdownCts.Cancel();
+
+        if (_broadcastHookSource is not null)
+        {
+            _broadcastHookSource.RemoveHook(OnBroadcastWndProc);
+            _broadcastHookSource = null;
+        }
 
         L.LanguageChanged -= OnLanguageChanged;
         SystemParameters.StaticPropertyChanged -= OnSystemParametersChanged;
@@ -530,6 +631,18 @@ public partial class App : Application
         _lobbySync?.Dispose();
         _onlineAuth?.Dispose();
         _shutdownCts.Dispose();
+
+        if (_instanceMutex is not null)
+        {
+            if (_ownsInstanceMutex)
+            {
+                try { _instanceMutex.ReleaseMutex(); } catch { }
+                _ownsInstanceMutex = false;
+            }
+            _instanceMutex.Dispose();
+            _instanceMutex = null;
+        }
+
         base.OnExit(e);
     }
 }

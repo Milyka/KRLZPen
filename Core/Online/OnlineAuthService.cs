@@ -20,10 +20,12 @@ public sealed class OnlineAuthService : IDisposable
 {
     private const int MaxCallbackBodyBytes = 32 * 1024;
     private static readonly byte[] DpapiEntropy = Encoding.UTF8.GetBytes("KRLZPen.Session.v1.2::CurrentUser");
+    private static readonly object SessionFileLock = new();
 
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(20) };
     private readonly SemaphoreSlim _refreshLock = new(1, 1);
     private CancellationTokenSource? _browserLoginCts;
+    private volatile bool _userCancelledBrowserLogin;
 
     public OnlineSession? CurrentSession { get; private set; }
     public bool IsSignedIn => CurrentSession is not null && !string.IsNullOrEmpty(CurrentSession.Uid);
@@ -158,6 +160,7 @@ public sealed class OnlineAuthService : IDisposable
     public async Task<(bool Ok, string? Error)> SignInViaBrowserAsync()
     {
         CancelBrowserSignIn();
+        _userCancelledBrowserLogin = false;
         var cts = new CancellationTokenSource(TimeSpan.FromMinutes(3));
         _browserLoginCts = cts;
         SessionChanged?.Invoke();
@@ -218,7 +221,7 @@ public sealed class OnlineAuthService : IDisposable
                     }
                     catch when (cts.IsCancellationRequested)
                     {
-                        return (false, "Cancelled");
+                        return (false, _userCancelledBrowserLogin ? "Cancelled" : "Timeout");
                     }
 
                     try
@@ -282,7 +285,7 @@ public sealed class OnlineAuthService : IDisposable
                         string handle = root.TryGetProperty("handle", out var h) ? (h.GetString() ?? $"{displayName}#{tag}") : $"{displayName}#{tag}";
                         string email = root.TryGetProperty("email", out var em) ? (em.GetString() ?? "") : "";
 
-                        if (string.IsNullOrEmpty(uid) || string.IsNullOrEmpty(idToken) || string.IsNullOrEmpty(refreshToken))
+                        if (!OnlineIdValidator.IsSafeKey(uid) || string.IsNullOrEmpty(idToken) || string.IsNullOrEmpty(refreshToken))
                         {
                             ctx.Response.StatusCode = 400;
                             ctx.Response.Close();
@@ -298,17 +301,29 @@ public sealed class OnlineAuthService : IDisposable
                             continue;
                         }
 
-                        CurrentSession = new OnlineSession
+                        var candidateSession = new OnlineSession
                         {
                             Uid = verified.Value.Uid,
                             Email = string.IsNullOrEmpty(verified.Value.Email) ? email : verified.Value.Email,
-                            DisplayName = displayName,
-                            Tag = tag,
-                            Handle = handle,
+                            DisplayName = OnlineIdValidator.Truncate(displayName, 48, "User"),
+                            Tag = OnlineIdValidator.Truncate(tag, 8, "0000"),
+                            Handle = OnlineIdValidator.Truncate(handle, 60, $"{displayName}#{tag}"),
                             IdToken = idToken,
                             RefreshToken = refreshToken,
-                            ExpiresAtUtc = DateTimeOffset.UtcNow.AddMinutes(55)
+                            ExpiresAtUtc = TryExtractJwtExpiryUtc(idToken) ?? DateTimeOffset.UtcNow.AddMinutes(5)
                         };
+
+                        CurrentSession = candidateSession;
+
+                        // Immediately exchange refreshToken so we verify it is valid and obtain an exact 1-hour expiry window
+                        string? refreshedToken = await GetValidIdTokenAsync(forceRefresh: true, ct: cts.Token);
+                        if (string.IsNullOrEmpty(refreshedToken) || CurrentSession is null)
+                        {
+                            CurrentSession = null;
+                            ctx.Response.StatusCode = 401;
+                            ctx.Response.Close();
+                            continue;
+                        }
 
                         await RefreshUserProfileFromFirestoreAsync(cts.Token);
                         SaveSessionEncrypted(CurrentSession);
@@ -323,7 +338,7 @@ public sealed class OnlineAuthService : IDisposable
                     }
                     catch (OperationCanceledException)
                     {
-                        return (false, "Cancelled");
+                        return (false, _userCancelledBrowserLogin ? "Cancelled" : "Timeout");
                     }
                     catch (Exception reqEx)
                     {
@@ -337,7 +352,7 @@ public sealed class OnlineAuthService : IDisposable
                     }
                 }
 
-                return (false, "Timeout");
+                return (false, _userCancelledBrowserLogin ? "Cancelled" : "Timeout");
             }
         }
         catch (Exception ex)
@@ -400,10 +415,11 @@ public sealed class OnlineAuthService : IDisposable
 
     public void CancelBrowserSignIn()
     {
-        if (_browserLoginCts is null)
+        var cts = Interlocked.Exchange(ref _browserLoginCts, null);
+        if (cts is null)
             return;
-        try { _browserLoginCts.Cancel(); } catch { }
-        _browserLoginCts = null;
+        _userCancelledBrowserLogin = true;
+        try { cts.Cancel(); } catch { }
         SessionChanged?.Invoke();
     }
 
@@ -510,19 +526,43 @@ public sealed class OnlineAuthService : IDisposable
         }
     }
 
+    private async Task<HttpResponseMessage?> SendAuthorizedAsync(
+        Func<string, HttpRequestMessage> requestFactory,
+        CancellationToken ct = default)
+    {
+        string? token = await GetValidIdTokenAsync(false, ct).ConfigureAwait(false);
+        if (string.IsNullOrEmpty(token))
+            return null;
+
+        using var req1 = requestFactory(token);
+        var resp = await _http.SendAsync(req1, ct).ConfigureAwait(false);
+        if (resp.StatusCode != HttpStatusCode.Unauthorized)
+            return resp;
+
+        resp.Dispose();
+        string? refreshed = await GetValidIdTokenAsync(forceRefresh: true, ct).ConfigureAwait(false);
+        if (string.IsNullOrEmpty(refreshed))
+            return null;
+
+        using var req2 = requestFactory(refreshed);
+        return await _http.SendAsync(req2, ct).ConfigureAwait(false);
+    }
+
     public async Task RefreshUserProfileFromFirestoreAsync(CancellationToken ct = default)
     {
         var session = CurrentSession;
-        string? token = await GetValidIdTokenAsync(false, ct);
-        if (session is null || string.IsNullOrEmpty(token))
+        if (session is null || !OnlineIdValidator.IsSafeKey(session.Uid))
             return;
 
         try
         {
-            using var req = new HttpRequestMessage(HttpMethod.Get, $"{OnlineConfig.FirestoreBaseUrl}/users/{Uri.EscapeDataString(session.Uid)}");
-            req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
-            using var resp = await _http.SendAsync(req, ct);
-            if (!resp.IsSuccessStatusCode)
+            using var resp = await SendAuthorizedAsync(token =>
+            {
+                var req = new HttpRequestMessage(HttpMethod.Get, $"{OnlineConfig.FirestoreBaseUrl}/users/{Uri.EscapeDataString(session.Uid)}");
+                req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+                return req;
+            }, ct);
+            if (resp is null || !resp.IsSuccessStatusCode)
                 return;
 
             string body = await resp.Content.ReadAsStringAsync(ct);
@@ -530,9 +570,9 @@ public sealed class OnlineAuthService : IDisposable
             if (!doc.RootElement.TryGetProperty("fields", out var fields))
                 return;
 
-            string name = ReadFsString(fields, "displayName");
-            string tag = ReadFsString(fields, "tag");
-            string handle = ReadFsString(fields, "handle");
+            string name = OnlineIdValidator.Truncate(ReadFsString(fields, "displayName"), 48);
+            string tag = OnlineIdValidator.Truncate(ReadFsString(fields, "tag"), 8);
+            string handle = OnlineIdValidator.Truncate(ReadFsString(fields, "handle"), 60);
             if (!string.IsNullOrEmpty(name)) session.DisplayName = name;
             if (!string.IsNullOrEmpty(tag)) session.Tag = tag;
             if (!string.IsNullOrEmpty(handle)) session.Handle = handle;
@@ -552,13 +592,12 @@ public sealed class OnlineAuthService : IDisposable
     {
         var result = new List<OnlineFriend>();
         var session = CurrentSession;
-        string? token = await GetValidIdTokenAsync();
-        if (session is null || string.IsNullOrEmpty(token))
+        if (session is null)
             return result;
 
         try
         {
-            var queryPayload = new
+            string payloadJson = JsonSerializer.Serialize(new
             {
                 structuredQuery = new
                 {
@@ -573,13 +612,16 @@ public sealed class OnlineAuthService : IDisposable
                         }
                     }
                 }
-            };
+            });
 
-            using var req = new HttpRequestMessage(HttpMethod.Post, $"{OnlineConfig.FirestoreBaseUrl}:runQuery");
-            req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
-            req.Content = new StringContent(JsonSerializer.Serialize(queryPayload), Encoding.UTF8, "application/json");
-            using var resp = await _http.SendAsync(req);
-            if (!resp.IsSuccessStatusCode)
+            using var resp = await SendAuthorizedAsync(token =>
+            {
+                var req = new HttpRequestMessage(HttpMethod.Post, $"{OnlineConfig.FirestoreBaseUrl}:runQuery");
+                req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+                req.Content = new StringContent(payloadJson, Encoding.UTF8, "application/json");
+                return req;
+            });
+            if (resp is null || !resp.IsSuccessStatusCode)
                 return result;
 
             string body = await resp.Content.ReadAsStringAsync();
@@ -595,9 +637,9 @@ public sealed class OnlineAuthService : IDisposable
                 string uidB = ReadFsString(f, "uidB");
                 bool otherIsA = uidA != session.Uid;
                 string otherUid = otherIsA ? uidA : uidB;
-                string otherName = otherIsA ? ReadFsString(f, "nameA") : ReadFsString(f, "nameB");
-                string otherHandle = otherIsA ? ReadFsString(f, "handleA") : ReadFsString(f, "handleB");
-                if (!string.IsNullOrEmpty(otherUid))
+                string otherName = OnlineIdValidator.Truncate(otherIsA ? ReadFsString(f, "nameA") : ReadFsString(f, "nameB"), 48, "Friend");
+                string otherHandle = OnlineIdValidator.Truncate(otherIsA ? ReadFsString(f, "handleA") : ReadFsString(f, "handleB"), 60);
+                if (OnlineIdValidator.IsSafeKey(otherUid))
                     result.Add(new OnlineFriend(pairId, otherUid, otherName, otherHandle));
             }
 
@@ -615,13 +657,12 @@ public sealed class OnlineAuthService : IDisposable
     {
         var result = new List<OnlineLobbyInvite>();
         var session = CurrentSession;
-        string? token = await GetValidIdTokenAsync();
-        if (session is null || string.IsNullOrEmpty(token))
+        if (session is null)
             return result;
 
         try
         {
-            var queryPayload = new
+            string payloadJson = JsonSerializer.Serialize(new
             {
                 structuredQuery = new
                 {
@@ -636,13 +677,16 @@ public sealed class OnlineAuthService : IDisposable
                         }
                     }
                 }
-            };
+            });
 
-            using var req = new HttpRequestMessage(HttpMethod.Post, $"{OnlineConfig.FirestoreBaseUrl}:runQuery");
-            req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
-            req.Content = new StringContent(JsonSerializer.Serialize(queryPayload), Encoding.UTF8, "application/json");
-            using var resp = await _http.SendAsync(req);
-            if (!resp.IsSuccessStatusCode)
+            using var resp = await SendAuthorizedAsync(token =>
+            {
+                var req = new HttpRequestMessage(HttpMethod.Post, $"{OnlineConfig.FirestoreBaseUrl}:runQuery");
+                req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+                req.Content = new StringContent(payloadJson, Encoding.UTF8, "application/json");
+                return req;
+            });
+            if (resp is null || !resp.IsSuccessStatusCode)
                 return result;
 
             string body = await resp.Content.ReadAsStringAsync();
@@ -654,14 +698,18 @@ public sealed class OnlineAuthService : IDisposable
 
                 string docName = d.GetProperty("name").GetString() ?? "";
                 string inviteId = docName.Split('/').LastOrDefault() ?? "";
+                string lobbyCode = ReadFsString(f, "lobbyCode");
+                if (!OnlineIdValidator.IsSafeKey(inviteId) || !OnlineIdValidator.IsSafeKey(lobbyCode))
+                    continue;
+
                 result.Add(new OnlineLobbyInvite(
                     inviteId,
                     ReadFsString(f, "lobbyId"),
-                    ReadFsString(f, "lobbyCode"),
-                    ReadFsString(f, "lobbyTitle"),
+                    lobbyCode,
+                    OnlineIdValidator.Truncate(ReadFsString(f, "lobbyTitle"), 60, lobbyCode),
                     ReadFsString(f, "hostUid"),
-                    ReadFsString(f, "hostName"),
-                    ReadFsString(f, "hostHandle")));
+                    OnlineIdValidator.Truncate(ReadFsString(f, "hostName"), 48, "Host"),
+                    OnlineIdValidator.Truncate(ReadFsString(f, "hostHandle"), 60)));
             }
         }
         catch (Exception ex)
@@ -675,16 +723,17 @@ public sealed class OnlineAuthService : IDisposable
     public async Task<bool> SendFirestoreLobbyInviteAsync(string friendUid, string lobbyCode, string lobbyTitle)
     {
         var session = CurrentSession;
-        string? token = await GetValidIdTokenAsync();
-        if (session is null || string.IsNullOrEmpty(token))
+        if (session is null || !OnlineIdValidator.IsSafeKey(friendUid) || !OnlineIdValidator.IsSafeKey(lobbyCode))
             return false;
 
         try
         {
             string inviteId = $"{lobbyCode}_{friendUid}";
-            string docPath = $"projects/{OnlineConfig.ProjectId}/databases/(default)/documents/lobbyInvites/{inviteId}";
+            if (!OnlineIdValidator.IsSafeKey(inviteId))
+                return false;
 
-            var commitPayload = new
+            string docPath = $"projects/{OnlineConfig.ProjectId}/databases/(default)/documents/lobbyInvites/{Uri.EscapeDataString(inviteId)}";
+            string payloadJson = JsonSerializer.Serialize(new
             {
                 writes = new object[]
                 {
@@ -714,13 +763,16 @@ public sealed class OnlineAuthService : IDisposable
                         }
                     }
                 }
-            };
+            });
 
-            using var req = new HttpRequestMessage(HttpMethod.Post, $"{OnlineConfig.FirestoreBaseUrl}:commit");
-            req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
-            req.Content = new StringContent(JsonSerializer.Serialize(commitPayload), Encoding.UTF8, "application/json");
-            using var resp = await _http.SendAsync(req);
-            return resp.IsSuccessStatusCode;
+            using var resp = await SendAuthorizedAsync(token =>
+            {
+                var req = new HttpRequestMessage(HttpMethod.Post, $"{OnlineConfig.FirestoreBaseUrl}:commit");
+                req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+                req.Content = new StringContent(payloadJson, Encoding.UTF8, "application/json");
+                return req;
+            });
+            return resp is not null && resp.IsSuccessStatusCode;
         }
         catch (Exception ex)
         {
@@ -731,17 +783,19 @@ public sealed class OnlineAuthService : IDisposable
 
     public async Task DismissLobbyInviteAsync(string inviteId)
     {
-        string? token = await GetValidIdTokenAsync();
-        if (string.IsNullOrEmpty(token) || string.IsNullOrEmpty(inviteId))
+        if (!OnlineIdValidator.IsSafeKey(inviteId))
             return;
 
         try
         {
-            using var req = new HttpRequestMessage(
-                HttpMethod.Delete,
-                $"{OnlineConfig.FirestoreBaseUrl}/lobbyInvites/{Uri.EscapeDataString(inviteId)}");
-            req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
-            using var _ = await _http.SendAsync(req);
+            using var _ = await SendAuthorizedAsync(token =>
+            {
+                var req = new HttpRequestMessage(
+                    HttpMethod.Delete,
+                    $"{OnlineConfig.FirestoreBaseUrl}/lobbyInvites/{Uri.EscapeDataString(inviteId)}");
+                req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+                return req;
+            });
         }
         catch
         {
@@ -777,22 +831,45 @@ public sealed class OnlineAuthService : IDisposable
         return port;
     }
 
+    private static DateTimeOffset? TryExtractJwtExpiryUtc(string jwt)
+    {
+        try
+        {
+            string[] parts = jwt.Split('.');
+            if (parts.Length < 2) return null;
+            string payload = parts[1].Replace('-', '+').Replace('_', '/');
+            int pad = (4 - (payload.Length % 4)) % 4;
+            if (pad > 0) payload = payload.PadRight(payload.Length + pad, '=');
+            byte[] bytes = Convert.FromBase64String(payload);
+            using var doc = JsonDocument.Parse(bytes);
+            if (doc.RootElement.TryGetProperty("exp", out var expProp) && expProp.TryGetInt64(out long expUnix))
+            {
+                return DateTimeOffset.FromUnixTimeSeconds(Math.Max(0, expUnix - 120));
+            }
+        }
+        catch { }
+        return null;
+    }
+
     private static void SaveSessionEncrypted(OnlineSession session)
     {
         byte[]? plain = null;
         try
         {
-            string? dir = Path.GetDirectoryName(SessionFilePath);
-            if (!string.IsNullOrEmpty(dir))
-                Directory.CreateDirectory(dir);
-
-            plain = JsonSerializer.SerializeToUtf8Bytes(session);
-            byte[]? cipher = DpapiProtect(plain);
-            if (cipher is not null)
+            lock (SessionFileLock)
             {
-                string tmp = SessionFilePath + ".tmp";
-                File.WriteAllBytes(tmp, cipher);
-                File.Move(tmp, SessionFilePath, overwrite: true);
+                string? dir = Path.GetDirectoryName(SessionFilePath);
+                if (!string.IsNullOrEmpty(dir))
+                    Directory.CreateDirectory(dir);
+
+                plain = JsonSerializer.SerializeToUtf8Bytes(session);
+                byte[]? cipher = DpapiProtect(plain);
+                if (cipher is not null)
+                {
+                    string tmp = $"{SessionFilePath}.{Guid.NewGuid():N}.tmp";
+                    File.WriteAllBytes(tmp, cipher);
+                    File.Move(tmp, SessionFilePath, overwrite: true);
+                }
             }
         }
         catch (Exception ex)

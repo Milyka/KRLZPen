@@ -35,6 +35,14 @@ internal static class NativeMethods
     public const uint SWP_NOACTIVATE = 0x0010;
     public const uint SWP_FRAMECHANGED = 0x0020;
     public static readonly IntPtr HWND_TOPMOST = new(-1);
+    public static readonly IntPtr HWND_NOTOPMOST = new(-2);
+    public static readonly IntPtr HWND_BROADCAST = new(0xFFFF);
+
+    // GetSystemMetrics virtual desktop bounds (physical pixels under PerMonitorV2)
+    public const int SM_XVIRTUALSCREEN = 76;
+    public const int SM_YVIRTUALSCREEN = 77;
+    public const int SM_CXVIRTUALSCREEN = 78;
+    public const int SM_CYVIRTUALSCREEN = 79;
 
     // SetWindowDisplayAffinity flags
     public const uint WDA_NONE = 0x00000000;
@@ -243,6 +251,23 @@ internal static class NativeMethods
     public static extern bool UnhookWinEvent(IntPtr hWinEventHook);
 
     [DllImport("user32.dll")]
+    public static extern int GetSystemMetrics(int nIndex);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmFlush();
+
+    [DllImport("user32.dll")]
     public static extern IntPtr GetForegroundWindow();
 
     [DllImport("user32.dll")]
@@ -401,6 +426,54 @@ internal static class NativeMethods
     }
 
     /// <summary>
+    /// Returns physical WorkArea bounds and DPI scale (relative to 96 DPI) for the monitor containing
+    /// <paramref name="hwnd"/> (or <paramref name="probePoint"/> / cursor). Used for cross-window mixed-DPI positioning.
+    /// </summary>
+    public static (RECT WorkArea, double ScaleX, double ScaleY) GetMonitorWorkAreaPhysical(IntPtr hwnd, POINT? probePoint = null)
+    {
+        IntPtr hMon = IntPtr.Zero;
+        if (probePoint.HasValue)
+            hMon = MonitorFromPoint(probePoint.Value, MONITOR_DEFAULTTONEAREST);
+        else if (hwnd != IntPtr.Zero && IsWindow(hwnd))
+            hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        else if (GetCursorPos(out var cur))
+            hMon = MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST);
+
+        double scaleX = 1.0, scaleY = 1.0;
+        RECT work = new() { Left = 0, Top = 0, Right = 1920, Bottom = 1080 };
+        if (hMon != IntPtr.Zero)
+        {
+            var mi = new MONITORINFO { cbSize = (uint)Marshal.SizeOf<MONITORINFO>() };
+            if (GetMonitorInfo(hMon, ref mi))
+                work = mi.rcWork;
+
+            if (GetDpiForMonitor(hMon, MDT_EFFECTIVE_DPI, out uint dpiX, out uint dpiY) == 0 && dpiX > 0 && dpiY > 0)
+            {
+                scaleX = dpiX / 96.0;
+                scaleY = dpiY / 96.0;
+            }
+        }
+        return (work, scaleX, scaleY);
+    }
+
+    public static bool IsOwnProcessWindow(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero || !IsWindow(hwnd))
+            return false;
+        _ = GetWindowThreadProcessId(hwnd, out uint pid);
+        return pid == (uint)Environment.ProcessId;
+    }
+
+    public static string GetWindowClassName(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero || !IsWindow(hwnd))
+            return string.Empty;
+        var sb = new StringBuilder(128);
+        int len = GetClassName(hwnd, sb, sb.Capacity);
+        return len > 0 ? sb.ToString(0, len) : string.Empty;
+    }
+
+    /// <summary>
     /// Returns the DPI-aware WorkArea rectangle (in the reference window's WPF DIP coordinate space)
     /// for the monitor containing the given window or cursor, handling mixed-DPI multi-monitor layouts accurately.
     /// </summary>
@@ -452,21 +525,9 @@ internal static class NativeMethods
                         scaleY = dpiY / 96.0;
                     }
 
-                    // Convert monitor work-area width/height with target monitor DPI while preserving primary-relative origin
-                    IntPtr hPrimary = MonitorFromPoint(new POINT { X = 0, Y = 0 }, MONITOR_DEFAULTTONEAREST);
-                    double originScaleX = scaleX;
-                    double originScaleY = scaleY;
-                    if (hPrimary != IntPtr.Zero &&
-                        GetDpiForMonitor(hPrimary, MDT_EFFECTIVE_DPI, out uint pDpiX, out uint pDpiY) == 0 &&
-                        pDpiX > 0 && pDpiY > 0)
-                    {
-                        originScaleX = pDpiX / 96.0;
-                        originScaleY = pDpiY / 96.0;
-                    }
-
                     return new Rect(
-                        mi.rcWork.Left / originScaleX,
-                        mi.rcWork.Top / originScaleY,
+                        mi.rcWork.Left / scaleX,
+                        mi.rcWork.Top / scaleY,
                         (mi.rcWork.Right - mi.rcWork.Left) / scaleX,
                         (mi.rcWork.Bottom - mi.rcWork.Top) / scaleY);
                 }

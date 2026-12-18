@@ -67,10 +67,10 @@ public static class FluentThemeManager
                 var sys = SystemParameters.WindowGlassColor;
                 if (sys.A > 0)
                 {
+                    double lum = (0.299 * sys.R + 0.587 * sys.G + 0.114 * sys.B) / 255.0;
                     if (!state.IsLightTheme)
                     {
                         // Lighten very dark system accents slightly so they stay legible on Dark Frosted Glass
-                        double lum = (0.299 * sys.R + 0.587 * sys.G + 0.114 * sys.B) / 255.0;
                         if (lum < 0.42)
                         {
                             byte r = (byte)Math.Clamp(sys.R + (255 - sys.R) * 0.42, 0, 255);
@@ -78,6 +78,14 @@ public static class FluentThemeManager
                             byte b = (byte)Math.Clamp(sys.B + (255 - sys.B) * 0.42, 0, 255);
                             return Color.FromRgb(r, g, b);
                         }
+                    }
+                    else if (lum > 0.56)
+                    {
+                        // Darken overly bright system accents (yellow/mint/cyan) so text & borders stay legible on Light Glass
+                        byte r = (byte)Math.Clamp(sys.R * 0.58, 0, 255);
+                        byte g = (byte)Math.Clamp(sys.G * 0.58, 0, 255);
+                        byte b = (byte)Math.Clamp(sys.B * 0.58, 0, 255);
+                        return Color.FromRgb(r, g, b);
                     }
                     return Color.FromRgb(sys.R, sys.G, sys.B);
                 }
@@ -171,13 +179,16 @@ public static class FluentThemeManager
             res["FluentSwatchRing"] = FrozenBrush(Color.FromArgb(0x45, 0x00, 0x00, 0x00));
         }
 
+        double accentLum = (0.299 * accent.R + 0.587 * accent.G + 0.114 * accent.B) / 255.0;
         res["FluentAccent"] = FrozenBrush(accent);
+        res["FluentOnAccent"] = FrozenBrush(accentLum > 0.58 ? Color.FromRgb(0x11, 0x13, 0x18) : Colors.White);
         res["FluentAccentSoft"] = FrozenBrush(Color.FromArgb(light ? (byte)0x28 : (byte)0x32, accent.R, accent.G, accent.B));
         res["FluentAccentBorder"] = FrozenBrush(Color.FromArgb(0xAA, accent.R, accent.G, accent.B));
-        res["FluentDanger"] = FrozenBrush(Color.FromRgb(0xFF, 0x5F, 0x6D));
-        res["FluentDangerSoft"] = FrozenBrush(Color.FromArgb(0x32, 0xFF, 0x5F, 0x6D));
+        res["FluentDanger"] = FrozenBrush(light ? Color.FromRgb(0xD9, 0x2D, 0x3E) : Color.FromRgb(0xFF, 0x5F, 0x6D));
+        res["FluentDangerSoft"] = FrozenBrush(Color.FromArgb(light ? (byte)0x24 : (byte)0x32, 0xFF, 0x5F, 0x6D));
         res["FluentGreen"] = FrozenBrush(light ? Color.FromRgb(0x0E, 0x8A, 0x4E) : Color.FromRgb(0x4C, 0xE0, 0x9B));
 
+        Popovers.PopoverAnimator.GlobalSmoothAnimations = state.SmoothAnimationsEnabled;
         ThemeChanged?.Invoke();
     }
 

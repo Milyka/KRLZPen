@@ -511,6 +511,8 @@ public static class L
         ["toast.screenshot_copied"] = "Copied {0} × {1} to clipboard",
         ["toast.screenshot_saved"] = "Saved PNG + copied: {0}",
         ["toast.screenshot_failed"] = "Screenshot capture failed — see crash.log",
+        ["toast.gaming_safe_on"] = "Gaming Safe Mode ON — focus & mouse protected",
+        ["toast.gaming_safe_off"] = "Gaming Safe Mode OFF",
 
         // Tray
         ["tray.tip_default"] = "KRLZ Pen — toggle drawing with your hotkey",
@@ -626,7 +628,7 @@ public static class L
         ["msr.shape.plain"] = "Без рамки",
         ["msr.stamps.quick_review"] = "Быстрые штампы проверки",
         ["msr.stamps.custom_label"] = "Свой текстовый штамп",
-        ["msr.stamps.custom_tip"] = "Введите короткий текст (например: ПРОВЕРИТЬ, VIP) и нажмите Применить",
+        ["msr.stamps.custom_tip"] = "Введите короткий текст (например: ПРОВЕРИТЬ, VIP) и нажмите «Взять»",
         ["msr.stamps.use_custom"] = "Взять",
         ["msr.stamps.visual_style"] = "Стиль штампа",
         ["msr.style.solid"] = "Заливка",
@@ -941,7 +943,7 @@ public static class L
         ["online.open_web"] = "Открыть сайт KRLZ Pen",
         ["online.manage_web"] = "Друзья и лобби на сайте",
         ["online.signout"] = "Выйти",
-        ["online.copy"] = "Тег",
+        ["online.copy"] = "Копир.",
         ["online.copied"] = "Скопировано!",
         ["online.create_lobby"] = "Создать лобби экрана",
         ["online.lobby_title_hint"] = "Название лобби (необязательно)",
@@ -978,7 +980,9 @@ public static class L
         ["online.err_private"] = "Приватное лобби или неверный код (нужен инвайт).",
         ["online.err_not_found"] = "Лобби не найдено.",
         ["online.toast_kicked"] = "Хост выгнал тебя из лобби",
-        ["online.toast_closed"] = "Хост закрыл лобби"
+        ["online.toast_closed"] = "Хост закрыл лобби",
+        ["toast.gaming_safe_on"] = "Игровой режим ВКЛ — фокус и мышь защищены",
+        ["toast.gaming_safe_off"] = "Игровой режим ВЫКЛ"
     };
 
     private static readonly Dictionary<ToolType, string> RuShapeNames = new()
